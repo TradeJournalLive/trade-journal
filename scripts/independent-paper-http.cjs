@@ -1,6 +1,7 @@
 const {createServer}=require('node:http');
 const {timingSafeEqual,createHmac}=require('node:crypto');
-const deliveryCredential=secret=>createHmac('sha256',secret).update('shadow-delivery-only-v1').digest('hex');
+// Version diagnostic credentials independently of the signal secret and database owner.
+const deliveryCredential=secret=>createHmac('sha256',secret).update('shadow-delivery-only-v2').digest('hex');
 const equal=(a,b)=>{const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return x.length===y.length&&timingSafeEqual(x,y);};
 function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthetic=false,handleRequest}){
   if(webhookSecret?.length<16||adminToken?.length<32||!webhookSecret||!adminToken)throw Error('PRIVATE_EXECUTION_CONFIGURATION_REQUIRED');
