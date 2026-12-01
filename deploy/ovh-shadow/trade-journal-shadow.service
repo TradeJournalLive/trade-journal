@@ -1,0 +1,26 @@
+[Unit]
+Description=Trade Journal isolated paper rehearsal
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/trade-journal-shadow
+EnvironmentFile=/etc/trade-journal-shadow.env
+ExecStart=/usr/bin/node /opt/trade-journal-shadow/scripts/ovh-independent-stage.cjs
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=30s
+DynamicUser=yes
+StateDirectory=trade-journal-shadow
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

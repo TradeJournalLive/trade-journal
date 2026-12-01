@@ -1,0 +1,16 @@
+shadow.example.com {
+	@panel path /stage /stage/*
+	@alerts {
+		method POST
+		path /api/v1/webhooks/tradingview
+	}
+	handle @panel {
+		reverse_proxy 127.0.0.1:3019
+	}
+	handle @alerts {
+		reverse_proxy 127.0.0.1:3019
+	}
+	handle {
+		respond 404
+	}
+}
