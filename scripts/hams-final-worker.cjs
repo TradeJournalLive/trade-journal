@@ -21,7 +21,7 @@ const { emptyHamsState, setHamsEnabled, enterHams, markHams, hamsContract, hamsF
 const { loadHamsRecords, hamsRecoveryView } = loadAlgo('hamsHistory');
 const { initializeHamsLimits, receiveHamsLimit, markHamsLimit, emergencyHamsLimit, project } = loadAlgo('hamsLimitAdapter');
 const { applyReconstruction } = loadAlgo('paperReconciliation');
-const { canArmNifty } = loadAlgo('niftyLimitPaper');
+const { canArmNifty, observeLimitIndex } = loadAlgo('niftyLimitPaper');
 const { niftyFreshSessionAt, startNiftyLossCycle, niftyPaperStatus } = loadAlgo('niftyLossCycle');
 const TABLE = 'tradingview_signal_events', STRATEGY = '__hams_final_worker__', INDEX = 'NSE:NIFTY50-INDEX';
 const root = path.resolve('.paper-worker'), directory = path.join(root, 'hams-final');
@@ -194,6 +194,7 @@ function onMessage(message) {
         continue;
       }
       const at = now();
+      let observedIndex = false;
       if (r.type === 'dp') { const d = readDepth(r,at); if (d) depths.set(r.symbol,d); }
       else {
         const t = Number(r.exch_feed_time)*1000;
@@ -201,12 +202,21 @@ function onMessage(message) {
         const ltp=Number(r.ltp);
         if(r.symbol===state.position?.contract.id&&Number.isFinite(ltp)&&ltp>0&&
             (activeLtp?.contract!==r.symbol||t>=activeLtp.at))activeLtp={contract:r.symbol,value:ltp,at:t};
-        if (r.symbol === INDEX && Number(r.ltp)>0) spot = { price:Number(r.ltp),at:t };
+        if (r.symbol === INDEX && Number.isFinite(ltp) && ltp>0) {
+          spot = { price:ltp,at:t };
+          observedIndex = true;
+        }
         else if (Number(r.bid_price)>0 && Number(r.ask_price)>=Number(r.bid_price)) quotes.set(r.symbol,{ at:new Date(t).toISOString(),bid:Number(r.bid_price),ask:Number(r.ask_price),bidSize:Number(r.bid_size),askSize:Number(r.ask_size) });
       }
       if (spot && Date.now()-spot.at <= 5000) feedAt = new Date(spot.at).toISOString();
       guardOwnershipPause();
-      if (!executionAllowed()) continue;
+      if (!executionAllowed()) {
+        // Preserve real index observations without evaluating entries, exits or the paused position.
+        if (!stopped && observedIndex && state.rulesV2 && !state.rulesV2.emergency?.pending) {
+          state.rulesV2.ticks = observeLimitIndex(state.rulesV2.ticks,at,spot.price);
+        }
+        continue;
+      }
       if (!state.rulesV2 && state.position && r.symbol === state.position.contract.id) {
         const q = contractQuotes(at).find(c => c.id === r.symbol);
         if (q) {
