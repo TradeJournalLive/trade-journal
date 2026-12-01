@@ -5,6 +5,7 @@ const { mkdir, writeFile, rename, rm, readFile, lstat } = require('node:fs/promi
 const { join, isAbsolute } = require('node:path');
 const { homedir } = require('node:os');
 const { createLiveFyersAuth } = require('./live-fyers-auth.cjs');
+const { verifyPilotProtection } = require('./live-fyers-pilot-check.cjs');
 
 async function storeToken(directory, key, token) {
   const iv = randomBytes(12);
@@ -38,12 +39,12 @@ async function checkBroker(directory, key, appId, fetcher) {
         const rows = body.orderBook;
         if (!Array.isArray(rows) || rows.some(row => ![1, 2, 4, 5, 6, 7].includes(row?.status)))
           return [name, { error: 'UNVERIFIED (unexpected FYERS order status or payload)' }];
-        return [name, { active: rows.filter(row => row.status === 4 || row.status === 6).length }];
+        return [name, { rows, active: rows.filter(row => row.status === 4 || row.status === 6).length }];
       }
       const rows = body.netPositions;
       if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.netQty)))
         return [name, { error: 'UNVERIFIED (unexpected FYERS position payload)' }];
-      return [name, { active: rows.filter(row => row.netQty !== 0).length }];
+      return [name, { rows, active: rows.filter(row => row.netQty !== 0).length }];
     } catch {
       return [name, { error: 'FAILED (broker request unavailable)' }];
     }
@@ -119,8 +120,24 @@ async function createService(env, { fetcher = fetch } = {}) {
           throw error;
         }
       }
-      if (url.pathname === '/live/fyers/check' && req.method === 'POST') {
+      if (['/live/fyers/check', '/live/fyers/pilot-check'].includes(url.pathname) && req.method === 'POST') {
         if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
+        const pilot = url.pathname.endsWith('/pilot-check');
+        let params;
+        if (pilot) {
+          if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] || ''))
+            return finish(415, 'Form data required.');
+          const chunks = [];
+          let size = 0;
+          for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 2048) return finish(413, 'Form too large.');
+            chunks.push(chunk);
+          }
+          params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          if (params.getAll('entryId').length !== 1 || params.getAll('stopId').length !== 1)
+            return finish(400, 'One entry ID and one stop ID are required.');
+        }
         let result;
         try {
           brokerCheck ??= checkBroker(dir, key, env.LIVE_FYERS_APP_ID, fetcher).finally(() => { brokerCheck = undefined; });
@@ -129,6 +146,12 @@ async function createService(env, { fetcher = fetch } = {}) {
         catch { return finish(409, 'Saved session unavailable. Return to /live and reconnect FYERS.'); }
         const { orders, positions } = result;
         const verified = !orders.error && !positions.error;
+        if (pilot) {
+          if (!verified) return finish(502, 'Broker readings unavailable. Order submission disabled.');
+          const verdict = verifyPilotProtection(orders.rows, positions.rows, params.get('entryId'), params.get('stopId'));
+          return finish(verdict === 'MATCHING_STOP_OBSERVED' ? 200 : 409,
+            verdict + '\nRead-only snapshots, not a fill or outage guarantee. Order submission disabled.');
+        }
         return finish(verified ? 200 : 502, [
           'Orders: ' + (orders.error || 'OK (' + orders.active + ' pending or in transit)'),
           'Positions: ' + (positions.error || 'OK (' + positions.active + ' open)'),
@@ -155,7 +178,7 @@ async function createService(env, { fetcher = fetch } = {}) {
         res.setHeader('Referrer-Policy', 'same-origin');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; form-action 'self' https://api-t1.fyers.in");
-        return finish(200, '<!doctype html><meta charset="utf-8"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form><form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form>');
+        return finish(200, '<!doctype html><meta charset="utf-8"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form><form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form><h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> <label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
       }
       return finish(404, 'Not found.');
     } catch {
