@@ -1,14 +1,23 @@
 // Deliberately separate from cloud-worker-host.cjs. Never starts production workers.
 const path=require('node:path'),crypto=require('node:crypto');
+const {realpathSync}=require('node:fs');
+const {homedir}=require('node:os');
 const {createIndependentPaperEngine}=require('./independent-paper-engine.cjs');
 const {createIndependentPaperHttp}=require('./independent-paper-http.cjs');
 const {createWorkerDiagnostics}=require('./worker-diagnostics.cjs');
 const {observedRequest}=require('./paper-incident-report.cjs');
 function startIndependentPaperRunner(env=process.env){
-  const {INDEPENDENT_PAPER_MODE:mode,INDEPENDENT_PAPER_DB:file,INDEPENDENT_PAPER_WEBHOOK_SECRET:webhookSecret,INDEPENDENT_PAPER_ADMIN_TOKEN:adminToken}=env;
-  if(mode!=='SHADOW'||!file||!path.isAbsolute(file)||webhookSecret?.length<16||adminToken?.length<32)throw Error('EXPLICIT_PRIVATE_SHADOW_CONFIGURATION_REQUIRED');
-  if(file.includes('/.paper-worker/')||file.endsWith('checkpoint.json'))throw Error('PRODUCTION_STORAGE_PATH_FORBIDDEN');
+  const {INDEPENDENT_PAPER_MODE:mode,INDEPENDENT_PAPER_WEBHOOK_SECRET:webhookSecret,INDEPENDENT_PAPER_ADMIN_TOKEN:adminToken}=env;
   const rsiOnly=env.INDEPENDENT_PAPER_PROFILE==='RSI_KERNAL';
+  let file=env.INDEPENDENT_PAPER_DB;
+  if(rsiOnly&&!file){
+    const home=realpathSync(env.HOME||homedir());
+    if(home==='/'||['/tmp','/private/tmp','/var/tmp','/private/var/tmp'].some(dir=>home===dir||home.startsWith(dir+'/')))
+      throw Error('RSI_KERNAL_REQUIRES_PERSISTENT_HOME');
+    file=path.join(home,'worker-private-storage','rsi-kernal','rsi-kernal.sqlite');
+  }
+  if(mode!=='SHADOW'||!file||!path.isAbsolute(file)||!webhookSecret||webhookSecret.length<(rsiOnly?32:16)||!adminToken||adminToken.length<32||(rsiOnly&&webhookSecret===adminToken))throw Error('EXPLICIT_PRIVATE_SHADOW_CONFIGURATION_REQUIRED');
+  if(file.includes('/.paper-worker/')||file.endsWith('checkpoint.json'))throw Error('PRODUCTION_STORAGE_PATH_FORBIDDEN');
   if(rsiOnly&&(path.basename(file)!=='rsi-kernal.sqlite'||env.stageRoutes||env.stageHealth))throw Error('RSI_KERNAL_REQUIRES_DEDICATED_STORAGE');
   if((env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN)&&(!env.INDEPENDENT_FYERS_APP_ID||!env.INDEPENDENT_FYERS_TOKEN||env.INDEPENDENT_SYNTHETIC_INPUT==='1'))throw Error('COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED');
   const engine=createIndependentPaperEngine({file,owner:crypto.createHash('sha256').update(webhookSecret).digest('hex'),currentStrategyId:rsiOnly?'nifty_rsi_kernal_1m_v1':env.INDEPENDENT_CURRENT_STRATEGY_ID||'nifty_paper_feed_v1',rsiOnly});
