@@ -62,9 +62,10 @@ function warnRsiRelay(code) {
 }
 if(env.RSI_QUOTE_RELAY_SECRET||env.RSI_QUOTE_RELAY_ORIGIN){
   try {
-    if(env.RSI_QUOTE_RELAY_ORIGIN!=='https://nodejs-1686001-6816137.cloudwaysnodeapps.com')
+    const origin='https://nodejs-1686001-6816137.cloudwaysnodeapps.com';
+    if(env.RSI_QUOTE_RELAY_ORIGIN&&env.RSI_QUOTE_RELAY_ORIGIN!==origin)
       throw Error('UNAPPROVED_RSI_QUOTE_DESTINATION');
-    publishRsiQuotes=createQuoteSender({origin:env.RSI_QUOTE_RELAY_ORIGIN,secret:env.RSI_QUOTE_RELAY_SECRET,onError:warnRsiRelay});
+    publishRsiQuotes=createQuoteSender({origin,secret:env.RSI_QUOTE_RELAY_SECRET,onError:warnRsiRelay});
   } catch {warnRsiRelay('CONFIGURATION_INVALID');}
 }
 function forwardRsiQuotes() {
