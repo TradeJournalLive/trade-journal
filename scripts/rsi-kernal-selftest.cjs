@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {Readable}=require('node:stream');
 const {createIndependentPaperEngine}=require('./independent-paper-engine.cjs');
-const {createIndependentPaperHttp}=require('./independent-paper-http.cjs');
+const {createIndependentPaperHttp,deliveryCredential}=require('./independent-paper-http.cjs');
 
 async function test(){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rsi-kernal-'));
@@ -21,6 +21,11 @@ async function test(){
     const original=[other.read('current'),other.read('hams')];
     assert.equal(engine.read('current').state.rules.balance,1000000);
     assert.equal(engine.read('hams'),null);
+    const probe={secret:deliveryCredential(webhookSecret),strategyId:'rsi_kernal_delivery_check_v1',signalId:'shadow-check-rsi-diagnostic-test',metadata:{diagnostic:true}};
+    assert.equal((await post('/api/v1/webhooks/tradingview',probe)).status,202);
+    assert.equal(engine.health().deliveryChecks.count,1);
+    assert.equal(engine.health().pendingSignals,0);
+    assert.equal(engine.read('current').state.rules.enabled,false);
     assert.equal((await post('/control',{strategy:'rsi-kernal',enabled:true,id:'arm-rsi'})).status,200);
     const tick=(n,spot,bid=99,ask=100)=>{
       now=base+n*1000;

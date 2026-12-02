@@ -20,8 +20,7 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
       if(direct){
         if(!equal(body.secret,body.metadata?.diagnostic===true?deliveryCredential(webhookSecret):webhookSecret))return send(401,{error:'Unauthorized'});
         if(body.metadata?.diagnostic===true){
-          if(rsiOnly)return send(422,{error:'Unsupported paper strategy'});
-          if(body.strategyId!=='independent_delivery_check_v1'||body.metadata.niftyPaper||body.metadata.hamsFinalPaper||body.metadata.btcPaper||body.metadata.ribbonPaper)return send(422,{error:'Invalid delivery check'});
+          if(body.strategyId!==(rsiOnly?'rsi_kernal_delivery_check_v1':'independent_delivery_check_v1')||body.metadata.niftyPaper||body.metadata.hamsFinalPaper||body.metadata.btcPaper||body.metadata.ribbonPaper)return send(422,{error:'Invalid delivery check'});
           return send(202,{...engine.store.probe(body.signalId),mode:'SHADOW',realOrdersEnabled:false,executionComplete:false,diagnostic:true});
         }
         const strategy=body.metadata?.hamsFinalPaper?'hams':body.metadata?.niftyPaper?'current':null;
