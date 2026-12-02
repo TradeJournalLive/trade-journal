@@ -19,17 +19,31 @@ function startIndependentPaperRunner(env=process.env){
   if(mode!=='SHADOW'||!file||!path.isAbsolute(file)||!webhookSecret||webhookSecret.length<(rsiOnly?32:16)||!adminToken||adminToken.length<32||(rsiOnly&&webhookSecret===adminToken))throw Error('EXPLICIT_PRIVATE_SHADOW_CONFIGURATION_REQUIRED');
   if(file.includes('/.paper-worker/')||file.endsWith('checkpoint.json'))throw Error('PRODUCTION_STORAGE_PATH_FORBIDDEN');
   if(rsiOnly&&(path.basename(file)!=='rsi-kernal.sqlite'||env.stageRoutes||env.stageHealth))throw Error('RSI_KERNAL_REQUIRES_DEDICATED_STORAGE');
-  const directFeed=Boolean(env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN);
-  if(directFeed&&(!env.INDEPENDENT_FYERS_APP_ID||!env.INDEPENDENT_FYERS_TOKEN||env.INDEPENDENT_SYNTHETIC_INPUT==='1'))throw Error('COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED');
+  const sessionKey=env.RSI_FYERS_WORKER_KEY;
+  if(sessionKey&&(!rsiOnly||env.INDEPENDENT_SYNTHETIC_INPUT==='1'||!/^[a-f0-9]{64}$/.test(sessionKey)||[adminToken,webhookSecret].includes(sessionKey)))throw Error('INVALID_RSI_SESSION_CONFIGURATION');
+  const directRequested=!sessionKey&&Boolean(env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN);
+  const missingDirect=[!env.INDEPENDENT_FYERS_APP_ID&&'INDEPENDENT_FYERS_APP_ID',!env.INDEPENDENT_FYERS_TOKEN&&'INDEPENDENT_FYERS_TOKEN'].filter(Boolean);
+  const directError=directRequested&&(env.INDEPENDENT_SYNTHETIC_INPUT==='1'?'SYNTHETIC_INPUT_CONFLICT':missingDirect.length?'COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED':null);
+  if(directError&&!rsiOnly)throw Error('COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED');
+  const directFeed=directRequested&&!directError;
   const engine=createIndependentPaperEngine({file,owner:crypto.createHash('sha256').update(webhookSecret).digest('hex'),currentStrategyId:rsiOnly?'nifty_rsi_kernal_1m_v1':env.INDEPENDENT_CURRENT_STRATEGY_ID||'nifty_paper_feed_v1',rsiOnly});
   let stopped=false,lastFailure=null,lastTickAt=null,tickCount=0,maxTickMs=0;
-  let feedBootstrap='NOT_CONFIGURED';
-  const diagnostics=createWorkerDiagnostics({emit:value=>console.error(JSON.stringify(value)),storagePath:path.dirname(file),secrets:()=>[webhookSecret,adminToken,env.RSI_QUOTE_RELAY_SECRET,env.INDEPENDENT_FYERS_TOKEN,env.INDEPENDENT_FYERS_SECRET,env.INDEPENDENT_STAGE_ADMIN_PASSWORD],context:()=>({mode:'SHADOW',stopped})});
-  const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,feed:{configured:directFeed,source:directFeed?'FYERS_DIRECT':'NONE',bootstrap:feedBootstrap,lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
-  const server=createIndependentPaperHttp({engine:{...engine,health,control(...args){if(stopped)throw Error('EXECUTION_STOPPED');return engine.control(...args);}},webhookSecret,adminToken,allowSynthetic:env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:env.stageRoutes,rsiOnly});
+  let feedBootstrap=directError?'CONFIGURATION_INCOMPLETE':'NOT_CONFIGURED';
+  const diagnostics=createWorkerDiagnostics({emit:value=>console.error(JSON.stringify(value)),storagePath:path.dirname(file),secrets:()=>[webhookSecret,adminToken,sessionKey,env.RSI_QUOTE_RELAY_SECRET,env.INDEPENDENT_FYERS_TOKEN,env.INDEPENDENT_FYERS_SECRET,env.INDEPENDENT_STAGE_ADMIN_PASSWORD],context:()=>({mode:'SHADOW',stopped})});
+  const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,feed:{configured:Boolean(sessionKey||directFeed),source:sessionKey?'FYERS_DIRECT_PANEL_SESSION':directRequested?'FYERS_DIRECT':'NONE',bootstrap:feedBootstrap,...(directError?{configurationError:directError,missing:missingDirect}:{}),lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
+  const server=createIndependentPaperHttp({engine:{...engine,health,control(strategy,change){if(stopped)throw Error('EXECUTION_STOPPED');if(rsiOnly&&change?.enabled===true){const age=Date.now()-Date.parse(lastTickAt);if(!Number.isFinite(age)||age<0||age>5000)throw Error('RSI_FRESH_QUOTES_REQUIRED');}return engine.control(strategy,change);}},webhookSecret,adminToken,allowSynthetic:!rsiOnly&&env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:env.stageRoutes,rsiOnly});
   let feed;
   const recordFailure=value=>{const raw=String(value.code||'UNKNOWN'),code=/^[A-Z][A-Z0-9_]{0,99}$|^\d+$/.test(raw)?raw:'FEED_PROCESSING_FAILED';if(value.step==='feed.processing')stopped=true;const error=value.error||Object.assign(new Error(code),{code});lastFailure={at:new Date().toISOString(),step:value.step,code,error:diagnostics.errorInfo(error)};diagnostics.failure(value.step,error);};
-  if(directFeed){
+  if(sessionKey){
+    feedBootstrap='WAITING_FOR_PANEL_SESSION';
+    const {startSessionFeed}=require('./rsi-fyers-session.cjs');
+    const required=()=>{const r=engine.read('current').state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);};
+    const stop=startSessionFeed({key:sessionKey,directory:path.dirname(file),required,onTick:tick=>{
+      if(stopped)return;
+      const start=performance.now();engine.tick(tick);maxTickMs=Math.max(maxTickMs,performance.now()-start);lastTickAt=tick.at;tickCount++;feedBootstrap='RECEIVING_QUOTES';
+    },onError:failure=>{feedBootstrap='PANEL_SESSION_FEED_ERROR';recordFailure(failure);}});
+    feed=Promise.resolve(stop);
+  }else if(directFeed){
     feedBootstrap='STARTING';
     const {startIndependentFeed}=require('./independent-paper-feed.cjs');
     const required=()=>[...new Set((rsiOnly?['current']:['current','hams']).flatMap(s=>{const r=engine.read(s).state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);}))];
