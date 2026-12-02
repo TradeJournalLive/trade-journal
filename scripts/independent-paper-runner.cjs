@@ -21,8 +21,9 @@ function startIndependentPaperRunner(env=process.env){
   if(file.includes('/.paper-worker/')||file.endsWith('checkpoint.json'))throw Error('PRODUCTION_STORAGE_PATH_FORBIDDEN');
   if(rsiOnly&&(path.basename(file)!=='rsi-kernal.sqlite'||env.stageRoutes||env.stageHealth))throw Error('RSI_KERNAL_REQUIRES_DEDICATED_STORAGE');
   const relaySecret=env.RSI_QUOTE_RELAY_SECRET;
-  if(relaySecret&&(!rsiOnly||env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN||env.INDEPENDENT_SYNTHETIC_INPUT==='1'||!(/^[0-9a-f]{64}$/i.test(relaySecret))||[adminToken,webhookSecret].includes(relaySecret)))throw Error('INVALID_RSI_QUOTE_RELAY_CONFIGURATION');
-  if((env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN)&&(!env.INDEPENDENT_FYERS_APP_ID||!env.INDEPENDENT_FYERS_TOKEN||env.INDEPENDENT_SYNTHETIC_INPUT==='1'))throw Error('COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED');
+  if(relaySecret&&(!rsiOnly||env.INDEPENDENT_SYNTHETIC_INPUT==='1'||!(/^[0-9a-f]{64}$/i.test(relaySecret))||[adminToken,webhookSecret].includes(relaySecret)))throw Error('INVALID_RSI_QUOTE_RELAY_CONFIGURATION');
+  const directFeed=!relaySecret&&(env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN);
+  if(directFeed&&(!env.INDEPENDENT_FYERS_APP_ID||!env.INDEPENDENT_FYERS_TOKEN||env.INDEPENDENT_SYNTHETIC_INPUT==='1'))throw Error('COMPLETE_READ_ONLY_FEED_CONFIGURATION_REQUIRED');
   const engine=createIndependentPaperEngine({file,owner:crypto.createHash('sha256').update(webhookSecret).digest('hex'),currentStrategyId:rsiOnly?'nifty_rsi_kernal_1m_v1':env.INDEPENDENT_CURRENT_STRATEGY_ID||'nifty_paper_feed_v1',rsiOnly});
   let stopped=false,lastFailure=null,lastTickAt=null,tickCount=0,maxTickMs=0;
   const feedConfigured=Boolean(relaySecret||env.INDEPENDENT_FYERS_APP_ID&&env.INDEPENDENT_FYERS_TOKEN);
@@ -33,7 +34,7 @@ function startIndependentPaperRunner(env=process.env){
   const server=createIndependentPaperHttp({engine:{...engine,health,control(...args){if(stopped)throw Error('EXECUTION_STOPPED');return engine.control(...args);}},webhookSecret,adminToken,allowSynthetic:env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:relay||env.stageRoutes,rsiOnly});
   let feed;
   const recordFailure=value=>{const raw=String(value.code||'UNKNOWN'),code=/^[A-Z][A-Z0-9_]{0,99}$|^\d+$/.test(raw)?raw:'FEED_PROCESSING_FAILED';if(value.step==='feed.processing')stopped=true;const error=value.error||Object.assign(new Error(code),{code});lastFailure={at:new Date().toISOString(),step:value.step,code,error:diagnostics.errorInfo(error)};diagnostics.failure(value.step,error);};
-  if(env.INDEPENDENT_FYERS_APP_ID||env.INDEPENDENT_FYERS_TOKEN){
+  if(directFeed){
     const {startIndependentFeed}=require('./independent-paper-feed.cjs');
     const required=()=>[...new Set((rsiOnly?['current']:['current','hams']).flatMap(s=>{const r=engine.read(s).state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);}))];
     feed=startIndependentFeed({appId:env.INDEPENDENT_FYERS_APP_ID,accessToken:env.INDEPENDENT_FYERS_TOKEN,directory:path.dirname(file),required,request:(url,init)=>observedRequest(diagnostics,'FYERS','fyers.http',url,init),onTick:tick=>{if(!stopped){const start=performance.now();engine.tick(tick);maxTickMs=Math.max(maxTickMs,performance.now()-start);lastTickAt=tick.at;tickCount++;}},onError:recordFailure}).catch(error=>{recordFailure({step:'feed.start',code:error.code||'FYERS_FEED_START_FAILED',error});return null;});
