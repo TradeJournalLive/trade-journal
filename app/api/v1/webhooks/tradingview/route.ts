@@ -9,6 +9,7 @@ import { syncWebhookSheet } from "../../../../lib/algo/googleSheets";
 import { isolateTrackingSignal } from "../../../../lib/algo/trackingSignals";
 import { isolateHamsSignal } from "../../../../lib/algo/hamsSignal";
 import { isolateRibbonSignal } from "../../../../lib/algo/ribbonSignal";
+import { RSI_KERNAL_STRATEGY_ID, rsiKernalCandle } from "../../../../lib/algo/rsiKernalSignal";
 import { captureDeliveryTiming } from "../../../../lib/algo/signalTiming";
 
 export const runtime = "nodejs";
@@ -204,6 +205,15 @@ export async function POST(request: Request) {
       return jsonError("Webhook secret is required. Configure TRADINGVIEW_WEBHOOK_SECRET for production.", 401);
     }
 
+    const isRsi = payload.strategyId === RSI_KERNAL_STRATEGY_ID;
+    const rsiCandle = isRsi ? rsiKernalCandle(payload) : null;
+    if ((isRsi && !rsiCandle) || (!isRsi && payload.metadata?.rsiKernalPaper !== undefined))
+      return jsonError("Invalid RSI kernal paper signal.", 422);
+    if (rsiCandle) {
+      if (payload.signalId === payload.timestamp || payload.signalId === (payload.metadata?.rsiKernalPaper as { barOpen?: string }).barOpen)
+        payload.signalId = `rsi-${rsiCandle.closedAt}-${payload.action}`;
+      payload.metadata = { rsiKernalPaper: rsiCandle };
+    }
     const { errors, timestampMs } = validatePayload(payload);
     if (errors.length) return jsonError("Webhook validation failed.", 422, errors);
     if (/GOLD|XAU/i.test(payload.symbol ?? "") || payload.strategyId === "gold_vantage_tracking_v1" || payload.automation?.underlying === "GOLD") return jsonError("Gold module has been removed.", 410);
@@ -232,7 +242,9 @@ export async function POST(request: Request) {
 
     const signal = normalizeSignal(payload);
     signalRef = { signalId: signal.id.slice(0, 160), strategyId: signal.strategyId.slice(0, 80) };
-    const decision: AlgoDecision = signal.strategyId === "nifty_ribbon_test_3m_v1"
+    const decision: AlgoDecision = isRsi
+      ? { accepted: true, executionMode: "PAPER", stage: "READY_FOR_PAPER", reasons: ["RSI kernal signal received; receipt is not a fill."], checks: [{ label: "Paper strategy", ok: true, message: "RSI kernal only; live orders disabled." }] }
+      : signal.strategyId === "nifty_ribbon_test_3m_v1"
       ? { accepted: true, executionMode: "PAPER", stage: "READY_FOR_PAPER", reasons: ["Saved for the isolated NIFTY Ribbon Test worker; receipt is not an entry fill."], checks: [{ label: "Dedicated paper route", ok: true, message: "Ribbon Test only; live execution disabled." }] }
       : signal.strategyId === "nifty_hams_final_3m_v1"
       ? { accepted: true, executionMode: "PAPER", stage: "READY_FOR_PAPER", reasons: ["Saved for the isolated HAMS Final paper worker; receipt is not an entry fill."], checks: [{ label: "Dedicated paper route", ok: true, message: "HAMS Final only; live execution disabled." }] }
@@ -266,7 +278,8 @@ export async function POST(request: Request) {
         decision,
         queued: decision.accepted,
         persistence,
-        nextStep: decision.accepted
+        nextStep: isRsi ? "Await the RSI kernal paper worker. No real order is sent."
+          : decision.accepted
           ? "Resolve option chain contract -> run broker dry-run -> execute PAPER/LIVE according to strategy mode."
           : "Signal rejected by automation checks."
       },
