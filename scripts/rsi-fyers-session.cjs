@@ -3,6 +3,17 @@ const {fork}=require('node:child_process');
 const path=require('node:path');
 const SESSION_URL='https://trade-journal-migration.vercel.app/api/algo/rsi-kernal/session';
 const appIdPattern=/^[A-Za-z0-9]{5,76}-100$/;
+const feedSteps=new Set(['feed.start','feed.connection','feed.processing','fyers.subscription.refresh']);
+const feedCodes=new Set(['FYERS_INVALID_ACCESS_TOKEN','FYERS_CONTRACT_MASTER_UNAVAILABLE','FYERS_OPTION_CHAIN_UNAVAILABLE','FYERS_CONTRACT_SELECTION_EMPTY','FYERS_SOCKET_CLOSED','FYERS_SOCKET_ERROR','FYERS_REQUEST_TIMEOUT','FEED_PROCESSING_FAILED']);
+
+function feedFailure(value, fallback='feed.connection'){
+  const step=feedSteps.has(value?.step)?value.step:fallback;
+  const raw=String(value?.error?.code??value?.code??value?.error?.message??'');
+  const code=raw==='-15'?'FYERS_INVALID_ACCESS_TOKEN':feedCodes.has(raw)||/^FYERS_UPSTREAM_(?:NEG_)?[0-9]{1,6}$/.test(raw)?raw:
+    /^-?[0-9]{1,6}$/.test(raw)?'FYERS_UPSTREAM_'+raw.replace('-','NEG_'):
+    value?.error?.name==='TimeoutError'?'FYERS_REQUEST_TIMEOUT':'RSI_SESSION_FEED_FAILED';
+  return {step,code};
+}
 
 function requireFreshRsiQuotes(lastTickAt,now=Date.now()){
   const age=now-Date.parse(lastTickAt);
@@ -34,13 +45,13 @@ function startSessionFeed({key,directory,onTick,onError,required=()=>[],fetcher=
       if(closed||child&&session?.accessToken===next.accessToken&&session?.appId===next.appId)return;
       stopChild();
       const subprocess=spawn(path.join(__dirname,'rsi-fyers-session.cjs'),['feed'],{env:{PATH:process.env.PATH,TZ:'UTC'},stdio:['ignore','ignore','ignore','ipc']});
-      child=subprocess;session=next;
+      child=subprocess;session=next;let terminalFailure=false;
       subprocess.on('message',message=>{
         if(child!==subprocess||closed)return;
         if(message?.tick){try{onTick(message.tick);}catch{onError({step:'feed.processing',code:'RSI_SESSION_TICK_FAILED'});}}
-        if(message?.code)onError({step:'feed.connection',code:message.code==='-15'?'FYERS_INVALID_ACCESS_TOKEN':'RSI_SESSION_FEED_FAILED'});
+        if(message?.failure){terminalFailure=message.terminal===true;onError(feedFailure(message.failure));}
       });
-      const failed=()=>{if(child===subprocess){stopChild();onError({step:'feed.connection',code:'RSI_SESSION_FEED_STOPPED'});}};
+      const failed=()=>{if(child===subprocess){stopChild();if(!terminalFailure)onError({step:'feed.connection',code:'RSI_SESSION_FEED_STOPPED'});}};
       subprocess.once('exit',failed);subprocess.once('error',failed);
       subprocess.send({session:next,directory,required:required()},err=>{if(err)failed();});
     }catch(error){if(!closed){if(['RSI_SESSION_HTTP_401','RSI_SESSION_HTTP_404','RSI_SESSION_HTTP_409'].includes(error.message))stopChild();onError({step:'feed.session',code:/^RSI_SESSION_[A-Z0-9_]+$/.test(error.message)?error.message:'RSI_SESSION_UNAVAILABLE'});}}
@@ -61,8 +72,8 @@ if(require.main===module&&process.argv[2]==='feed'){
     try{
       stop=await require('./independent-paper-feed.cjs').startIndependentFeed({...session,directory,required:()=>required,
         onTick:tick=>{if(process.connected&&!sending){sending=true;process.send({tick},()=>{sending=false;});}},
-        onError:failure=>{if(process.connected)process.send({code:String(failure.error?.code??failure.code)},()=>{});}});
-    }catch(error){if(process.connected)process.send({code:String(error.code??'START_FAILED')},()=>process.exit(1));}
+        onError:failure=>{if(process.connected)process.send({failure:feedFailure(failure)},()=>{});}});
+    }catch(error){if(process.connected)process.send({failure:feedFailure({error},'feed.start'),terminal:true},()=>process.exit(1));else process.exit(1);}
   });
   process.once('disconnect',()=>{stop?.();process.exit(0);});
 }

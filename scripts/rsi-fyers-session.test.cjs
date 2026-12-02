@@ -40,3 +40,22 @@ test('uses isolated feed process and ignores messages after shutdown',async()=>{
   assert.equal(child.killed,true);
   assert.deepEqual(ticks,[{spot:25600}]);
 });
+
+test('reports safe feed details without replacing a terminal failure on exit',async()=>{
+  const child=new EventEmitter(),failures=[];
+  child.send=(_message,cb)=>cb();child.kill=()=>{child.killed=true;};
+  const close=startSessionFeed({key,directory:'/fixture',onTick:()=>{},onError:value=>failures.push(value),
+    fetcher:async()=>Response.json(session),spawn:()=>child});
+  try{
+    await new Promise(resolve=>setImmediate(resolve));
+    child.emit('message',{failure:{step:'feed.connection',code:'FYERS_SOCKET_CLOSED'}});
+    child.emit('message',{failure:{step:'feed.connection',code:'private error: fixture-token'}});
+    child.emit('message',{failure:{step:'feed.start',code:'-15'},terminal:true});
+    child.emit('exit',1);
+    assert.deepEqual(failures,[
+      {step:'feed.connection',code:'FYERS_SOCKET_CLOSED'},
+      {step:'feed.connection',code:'RSI_SESSION_FEED_FAILED'},
+      {step:'feed.start',code:'FYERS_INVALID_ACCESS_TOKEN'}
+    ]);
+  }finally{close();}
+});
