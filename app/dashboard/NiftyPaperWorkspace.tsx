@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import RsiKernalPaper from "./RsiKernalPaper";
 import { accountFetch } from "../lib/accountFetch";
 import { niftyFreshSessionAt, type NiftyPaperStatus } from "../lib/algo/niftyLossCycle";
 import { istDay, istTime } from "../lib/algo/reportDates";
@@ -119,8 +120,13 @@ function StrategySession({ strategy }: { strategy: Strategy }) {
 }
 
 export default function NiftyPaperWorkspace() {
+  const [view, setView] = useState<"hams" | "rsi">("hams");
   return <div className="space-y-4">
-    <StrategySession strategy="hams" />
+    <div role="group" aria-label="Paper strategies" className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+      <button type="button" aria-pressed={view === "hams"} className={`algo-action ${view === "hams" ? "primary" : "secondary"}`} onClick={() => setView("hams")}>{names.hams}</button>
+      <button type="button" aria-pressed={view === "rsi"} className={`algo-action ${view === "rsi" ? "primary" : "secondary"}`} onClick={() => setView("rsi")}>RSI kernal</button>
+    </div>
+    {view === "hams" ? <StrategySession strategy="hams" /> : <RsiKernalPaper />}
     <NiftyEmergency />
   </div>;
 }
