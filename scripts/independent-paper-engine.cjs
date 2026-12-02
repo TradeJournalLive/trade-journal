@@ -12,11 +12,13 @@ function changedRecords(before,after,strategy,at){
   for(const t of after.rules.trades)if(!before.rules.trades.some(p=>key(p)===key(t)))add('EXIT',key(t),t);
   for(const d of after.rules.decisions)if(!before.rules.decisions.some(p=>JSON.stringify(p)===JSON.stringify(d)))add('DECISION',[d.id,d.status,d.decidedAt],d);
   if(after.review&&!before.review)add('INCIDENT',after.review.id,after.review);
+  if(before.review&&!after.review)add('INCIDENT_ACK',before.review.id,{incidentId:before.review.id,reason:'FLAT_SHADOW_REVIEW_ACKNOWLEDGED'});
   return records;
 }
-function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto.randomUUID(),initialStates={},currentStrategyId=ids.current}){
+function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto.randomUUID(),initialStates={},currentStrategyId=ids.current,rsiOnly=false}){
+  const strategies=rsiOnly?['current']:['current','hams'];
   const store=new IndependentPaperStore(file,owner,{clock}),writer=store.claim(workerId),startedAt=stamp(clock());
-  for(const strategy of ['current','hams']){
+  for(const strategy of strategies){
     const rules=initialStates[strategy]||core.newLimitState(startedAt,strategy==='current'?1:3,strategy==='current',false);
     // Explicitly isolated shadow accounts; production balances are never imported implicitly.
     rules.lossCycleFrom??=cycle.niftyFreshSessionAt;cycle.startNiftyLossCycle(rules,startedAt);
@@ -34,10 +36,15 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
     });
   }
   function normalize(strategy,payload){
-    if(!ids[strategy]||payload?.strategyId!==(strategy==='current'?currentStrategyId:ids.hams)||payload.symbol!=='NSE:NIFTY'||!['BUY','SELL'].includes(payload.action)||String(payload.timeframe)!==(strategy==='current'?'1':'3')||typeof payload.signalId!=='string'||!payload.signalId.trim()||payload.signalId.length>200||payload.signalId.startsWith('panel-test-')||payload.metadata?.diagnostic||payload.metadata?.btcPaper||payload.metadata?.ribbonPaper||payload.metadata?.[strategy==='current'?'hamsFinalPaper':'niftyPaper'])throw issue('INVALID_DIRECT_SIGNAL');
+    if(!strategies.includes(strategy)||payload?.strategyId!==(strategy==='current'?currentStrategyId:ids.hams)||payload.symbol!=='NSE:NIFTY'||!['BUY','SELL'].includes(payload.action)||String(payload.timeframe)!==(strategy==='current'?'1':'3')||typeof payload.signalId!=='string'||!payload.signalId.trim()||payload.signalId.length>200||payload.signalId.startsWith('panel-test-')||payload.metadata?.diagnostic||payload.metadata?.btcPaper||payload.metadata?.ribbonPaper||payload.metadata?.[strategy==='current'?'hamsFinalPaper':'niftyPaper'])throw issue('INVALID_DIRECT_SIGNAL');
+    if(rsiOnly&&(payload.automation?.mode!=='PAPER'||payload.automation.enabled!==false))throw issue('INVALID_RSI_PAPER_MODE');
     const data=niftySignalCandle(payload.metadata?.[strategy==='current'?'niftyPaper':'hamsFinalPaper'],payload.timeframe),now=clock();
     if(!data||Date.parse(data.closedAt)>now||now-Date.parse(data.closedAt)>86400000)throw issue('INVALID_SIGNAL_CANDLE_TIME');
-    return {id:payload.signalId,strategyId:payload.strategyId,symbol:'NSE:NIFTY',action:payload.action,interval:Number(payload.timeframe),closedAt:data.closedAt,high:data.high,low:data.low,receivedAt:stamp(now)};
+    // TradingView accepts a standalone {{time}} placeholder in new JSON alerts.
+    const barOpen=rsiOnly?payload.metadata?.niftyPaper?.barOpen:payload.metadata?.hamsFinalPaper?.barOpen;
+    const id=(rsiOnly||strategy==='hams')&&payload.signalId===barOpen&&Number.isFinite(Date.parse(barOpen))
+      ? (rsiOnly?'rsi-kernal-':'hams-final-')+barOpen+'-NIFTY-'+payload.action : payload.signalId;
+    return {id,strategyId:payload.strategyId,symbol:'NSE:NIFTY',action:payload.action,interval:Number(payload.timeframe),closedAt:data.closedAt,high:data.high,low:data.low,receivedAt:stamp(now)};
   }
   function signal(strategy,payload){return store.receive(strategy,normalize(strategy,payload));}
   function process(strategy){
@@ -47,10 +54,10 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
   function tick(tick){
     const now=clock(),at=Date.parse(tick?.at);
     if(!Number.isFinite(at)||at>now||now-at>5000||!Number.isFinite(tick.spot)||tick.spot<=0||!Array.isArray(tick.chain))throw issue('STALE_OR_INVALID_MARKET_TICK');
-    for(const strategy of ['current','hams']){
+    for(const strategy of strategies){
       const saved=store.read(strategy).state,position=saved.rules.position;
       const q=position&&tick.chain.find(q=>q.id===position.contract.id&&Date.parse(q.at)<=now&&now-Date.parse(q.at)<=5000);
-      if(!saved.review&&((saved.feedAt&&at-Date.parse(saved.feedAt)>5000)||(position&&saved.activeQuoteAt&&!q&&now-Date.parse(saved.activeQuoteAt)>5000)))pause(strategy,'MARKET_PRICE_GAP','Fresh market observations were missing for more than five seconds. The exact intervening price path is unknown.',stamp(now));
+      if(!saved.review&&((saved.rules.position||saved.rules.setup)&&saved.feedAt&&at-Date.parse(saved.feedAt)>5000||(position&&saved.activeQuoteAt&&!q&&now-Date.parse(saved.activeQuoteAt)>5000)))pause(strategy,'MARKET_PRICE_GAP','Fresh market observations were missing for more than five seconds. The exact intervening price path is unknown.',stamp(now));
       step(strategy,state=>{
         if(state.review){state.rules.ticks=core.observeLimitIndex(state.rules.ticks,tick.at,tick.spot);return state;}
         state.feedAt=tick.at;if(q)state.activeQuoteAt=q.at;
@@ -72,7 +79,17 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
       state.rules.status=state.rules.position?'OPEN':enabled?'WAITING_FOR_SIGNAL':'DISABLED';return state;
     });
   }
-  function watchdog(){for(const s of ['current','hams']){const state=store.read(s).state;if(state.review||!state.feedAt||(!state.rules.position&&!state.rules.setup))continue;if(clock()-Date.parse(state.feedAt)>5000||(state.rules.position&&state.activeQuoteAt&&clock()-Date.parse(state.activeQuoteAt)>5000))pause(s,'MARKET_PRICE_GAP','The index or open-option price stream became stale. The unobserved price path requires review.');}}
-  return {signal,process,tick,pause,control,watchdog,renew:()=>store.renew(writer),read:s=>store.read(s),flush:t=>store.flush(t),health:()=>({...store.health(),strategies:Object.fromEntries(['current','hams'].map(s=>{const v=store.read(s);return [s,{revision:v.revision,enabled:v.state.rules.enabled,positionOpen:Boolean(v.state.rules.position),reviewRequired:Boolean(v.state.review),sessionInterrupted:v.state.sessionInterrupted}];}))}),close(){try{store.release(writer);}finally{store.close();}},store};
+  function acknowledgeFlatReview(strategy,id){
+    return step(strategy,state=>{
+      if(strategy!=='hams'||!state.review||state.review.id!==id)throw issue('SHADOW_REVIEW_ID_MISMATCH');
+      if(state.rules.position||state.rules.enabled||state.rules.pendingExit||state.review.positionOpen)throw issue('SHADOW_REVIEW_NOT_FLAT');
+      state.review=null;
+      state.rules.setup=null;
+      state.rules.status='DISABLED';
+      return state;
+    });
+  }
+  function watchdog(){for(const s of strategies){const state=store.read(s).state;if(state.review||!state.feedAt||(!state.rules.position&&!state.rules.setup))continue;if(clock()-Date.parse(state.feedAt)>5000||(state.rules.position&&state.activeQuoteAt&&clock()-Date.parse(state.activeQuoteAt)>5000))pause(s,'MARKET_PRICE_GAP','The index or open-option price stream became stale. The unobserved price path requires review.');}}
+  return {signal,process,tick,pause,control,acknowledgeFlatReview,watchdog,renew:()=>store.renew(writer),read:s=>store.read(s),flush:t=>store.flush(t),health:()=>({...store.health(),strategies:Object.fromEntries(strategies.map(s=>{const v=store.read(s);return [rsiOnly?'RSI kernal':s,{revision:v.revision,enabled:v.state.rules.enabled,positionOpen:Boolean(v.state.rules.position),reviewRequired:Boolean(v.state.review),sessionInterrupted:v.state.sessionInterrupted}];}))}),close(){try{store.release(writer);}finally{store.close();}},store};
 }
 module.exports={createIndependentPaperEngine,changedRecords,load};

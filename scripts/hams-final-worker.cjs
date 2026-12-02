@@ -52,6 +52,23 @@ const storageError=(message,cause)=>new Error(message,{cause:cause||new Error('M
 function stopWorker(operation,error,nextStatus){diagnostics.stop(operation,error);status=nextStatus;stopped=true;}
 function retryPublish(error){publishFailures++;publishRetryAt=Date.now()+Math.min(5000,500*2**Math.min(publishFailures-1,4));status='STORAGE_RETRY';diagnostics.failure('snapshot.retry',error);}
 const quotes = new Map(), depths = new Map(), processed = new Set();
+let sharedRsi, lastRsiQuote=0, lastRsiError=-Infinity;
+const rsiStrategyId='nifty_rsi_kernal_1m_v1';
+function rsiError(step){
+  if(Date.now()-lastRsiError<60000)return;
+  lastRsiError=Date.now();
+  console.warn(JSON.stringify({event:'RSI_SHARED_PAPER_ERROR',step}));
+}
+function publishSharedRsiQuote(){
+  if(!sharedRsi||!spot)return;
+  const at=Date.now();
+  if(at-lastRsiQuote<250||spot.at>at||at-spot.at>5000)return;
+  lastRsiQuote=at;
+  try{
+    const stamp=new Date(at).toISOString();
+    sharedRsi.observe({at:stamp,indexAt:new Date(spot.at).toISOString(),spot:spot.price,chain:contractQuotes(stamp)});
+  }catch{rsiError('quotes');}
+}
 function audit(type, value) { fs.appendFileSync(path.join(directory, `${day(now())}.jsonl`), JSON.stringify({ at: now(), type, value })+'\n', { mode: 0o600 }); }
 function save() {
   if (!initialized || !claimed) return;
@@ -205,6 +222,7 @@ function onMessage(message) {
         else if (Number(r.bid_price)>0 && Number(r.ask_price)>=Number(r.bid_price)) quotes.set(r.symbol,{ at:new Date(t).toISOString(),bid:Number(r.bid_price),ask:Number(r.ask_price),bidSize:Number(r.bid_size),askSize:Number(r.ask_size) });
       }
       if (spot && Date.now()-spot.at <= 5000) feedAt = new Date(spot.at).toISOString();
+      publishSharedRsiQuote();
       guardOwnershipPause();
       if (!executionAllowed()) continue;
       if (!state.rulesV2 && state.position && r.symbol === state.position.contract.id) {
@@ -295,7 +313,8 @@ async function poll() {
   if (busy || !owned()) return; busy=true;
   lastPollStartedAt=now();const finish=diagnostics.begin('signal.poll');let pollError;
   try {
-    const r=await db.from(TABLE).select('id,received_at,strategy_id,signal,raw_payload').eq('secret_hash',owner).in('strategy_id',[hamsFinalRules.strategyId,'__hams_final_control__']).gte('received_at',pollAfter).order('received_at').order('id').limit(1000);
+    const strategies=[hamsFinalRules.strategyId,'__hams_final_control__'];
+    const r=await db.from(TABLE).select('id,received_at,strategy_id,signal,raw_payload').eq('secret_hash',owner).in('strategy_id',strategies).gte('received_at',pollAfter).order('received_at').order('id').limit(1000);
     if (r.error || r.data?.length===1000) throw storageError('SIGNAL_STORAGE_UNAVAILABLE',r.error);
     // Audited recovery controls must precede any queued independent signals.
     const rows=[...(r.data||[])].sort((a,b)=>Number(Boolean(b.raw_payload?.reconstruction))-Number(Boolean(a.raw_payload?.reconstruction)));
@@ -340,6 +359,21 @@ async function poll() {
     }
     if(r.data?.length) pollAfter=new Date(Date.parse(r.data.at(-1).received_at)-60000).toISOString();
   } catch(error){pollError=error;throw error;} finally { lastPollFinishedAt=now();finish(pollError);busy=false; }
+}
+let rsiPollBusy=false;
+async function pollSharedRsi(){
+  if(!sharedRsi||rsiPollBusy)return;
+  rsiPollBusy=true;
+  try{
+    const receivedSince=new Date(Date.now()-60000).toISOString();
+    const result=await db.from(TABLE).select('signal').eq('secret_hash',owner)
+      .eq('strategy_id',rsiStrategyId).gte('received_at',receivedSince).order('received_at',{ascending:false}).limit(32);
+    if(result.error)throw Error('RSI_SIGNAL_READ_FAILED');
+    for(const row of (result.data||[]).reverse()){
+      try{sharedRsi.receive(row.signal);}catch{rsiError('signal');}
+    }
+  }catch{rsiError('poll');}
+  finally{rsiPollBusy=false;}
 }
 async function main() {
   journal = new HamsJournal(directory,owner);
@@ -405,6 +439,13 @@ async function main() {
   claimed = true;
   journal.initialize({owner,state,decisions,incidents,lastControl,revision,savedAt:saved?.savedAt||now()});
   initialized = true;
+  if(env.RSI_SHARED_PAPER==='1'){
+    try{
+      sharedRsi=require('./rsi-shared-paper.cjs').createSharedRsiPaper({directory,owner});
+      const timer=setInterval(()=>{try{sharedRsi.renew();}catch{rsiError('lease');return;}void pollSharedRsi();},3000);
+      timer.unref();
+    }catch{rsiError('startup');}
+  }
   ack=Date.parse(lease);
   if(process.argv.includes('--arm')){state=setHamsEnabled(state,true);lastControl={id:`cli-arm:${workerId}`,at:now(),enabled:true};}
   save();
@@ -433,5 +474,5 @@ async function main() {
   }
   throw new Error('HAMS_WORKER_STOPPED');
 }
-process.on('SIGTERM',()=>{diagnostics.stop('signal.SIGTERM',new Error('External termination signal'));stopped=true;save();socket?.close?.();process.exit(0);});
+process.on('SIGTERM',()=>{diagnostics.stop('signal.SIGTERM',new Error('External termination signal'));stopped=true;save();socket?.close?.();try{sharedRsi?.close();}catch{}process.exit(0);});
 main().catch(e=>{diagnostics.stop('main',e);stopped=true;try{save();}catch(error){diagnostics.failure('shutdown.save',error);}diagnostics.sample({exitCode:1});console.error(JSON.stringify({at:now(),workerId,error:diagnostics.errorInfo(e),firstStop:diagnostics.firstStop}));process.exit(1);});
