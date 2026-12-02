@@ -24,6 +24,10 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
           if(body.strategyId!=='independent_delivery_check_v1'||body.metadata.niftyPaper||body.metadata.hamsFinalPaper||body.metadata.btcPaper||body.metadata.ribbonPaper)return send(422,{error:'Invalid delivery check'});
           return send(202,{...engine.store.probe(body.signalId),mode:'SHADOW',realOrdersEnabled:false,executionComplete:false,diagnostic:true});
         }
+        if(body.metadata?.rsiKernalPaper!==undefined){
+          if(!rsiOnly||body.metadata.niftyPaper||body.metadata.hamsFinalPaper||body.metadata.btcPaper||body.metadata.ribbonPaper)return send(422,{error:'Unsupported paper strategy'});
+          body.metadata={niftyPaper:body.metadata.rsiKernalPaper};
+        }
         const strategy=body.metadata?.hamsFinalPaper?'hams':body.metadata?.niftyPaper?'current':null;
         if(!strategy)return send(422,{error:'Unsupported paper strategy'});
         const receipt=engine.signal(strategy,body);
