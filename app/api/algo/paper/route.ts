@@ -22,10 +22,10 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     if (body.market === "GOLD" || body.goldBreakoutEnabled !== undefined) return NextResponse.json({ error: "Gold module has been removed." }, { status: 410 });
+    if (body.market === "NIFTY" || body.niftyOptionsEnabled !== undefined) return NextResponse.json({ error: "NIFTY Current has been retired. Paper history remains available." }, { status: 410 });
     if (body.stopAndClose !== undefined && (body.market !== "BTC" || body.stopAndClose !== true)) return NextResponse.json({ error: "Invalid close request." }, { status: 400 });
     if (body.deleteTrade !== undefined && (body.market !== "BTC" || typeof body.deleteTrade !== "string" || body.deleteTrade.length > 300)) return NextResponse.json({ error: "Invalid trade deletion." }, { status: 400 });
     if (body.nextCandle !== undefined && typeof body.nextCandle !== "boolean") return NextResponse.json({ error: "Invalid execution rule." }, { status: 400 });
-    if (body.niftyOptionsEnabled !== undefined && (body.market !== "NIFTY" || typeof body.niftyOptionsEnabled !== "boolean")) return NextResponse.json({ error: "Invalid options switch." }, { status: 400 });
     if (body.btcBreakoutEnabled !== undefined && (body.market !== "BTC" || typeof body.btcBreakoutEnabled !== "boolean")) return NextResponse.json({ error: "Invalid BTC breakout switch." }, { status: 400 });
     if (!markets.includes(body.market) || typeof body.enabled !== "boolean") return NextResponse.json({ error: "Invalid market or switch." }, { status: 400 });
     if (body.symbol !== undefined && (typeof body.symbol !== "string" || !/^[A-Z0-9_]+:[A-Z0-9_.!]+$/.test(body.symbol))) return NextResponse.json({ error: "Invalid price feed." }, { status: 400 });
@@ -45,11 +45,6 @@ export async function POST(request: Request) {
       const { data } = await db.from("tradingview_signal_events").select("received_at,raw_payload").eq("secret_hash", hashWebhookSecret(secret)).eq("strategy_id", "__btc_delta_worker__").eq("signal_id", "state").maybeSingle();
       const heartbeatAge = Date.now() - Date.parse(data?.received_at || ""), quoteAge = Date.now() - Date.parse(data?.raw_payload?.saved?.state?.previousTick?.timestamp || "");
       if (![heartbeatAge, quoteAge].every(age => Number.isFinite(age) && age >= 0 && age <= 15000) || String(data?.raw_payload?.workerStatus).startsWith("STOPPED_")) return NextResponse.json({ error: "Fresh Delta BTC data is required before arming entries." }, { status: 409 });
-    }
-    if (body.niftyOptionsEnabled === true) {
-      const { data } = await db.from("tradingview_signal_events").select("received_at,raw_payload").eq("secret_hash", hashWebhookSecret(secret)).eq("strategy_id", "__nifty_paper_worker__").eq("signal_id", "state").maybeSingle();
-      if(data?.raw_payload?.state?.checkpoint?.rulesV2?.emergency?.pending)return NextResponse.json({error:"Emergency exit is pending. Wait for a verified closure before re-arming."},{status:409});
-      if (!data || Date.now() - Date.parse(data.received_at) > 15000) return NextResponse.json({ error: "Options worker is offline. Start the Mac worker before arming paper entries." }, { status: 409 });
     }
     const now = new Date().toISOString();
     const id = randomUUID();
