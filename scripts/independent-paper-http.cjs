@@ -2,7 +2,7 @@ const {createServer}=require('node:http');
 const {timingSafeEqual,createHmac}=require('node:crypto');
 const deliveryCredential=secret=>createHmac('sha256',secret).update('shadow-delivery-only-v1').digest('hex');
 const equal=(a,b)=>{const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return x.length===y.length&&timingSafeEqual(x,y);};
-function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthetic=false,handleRequest}){
+function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthetic=false,handleRequest,rsiOnly=false}){
   if(webhookSecret?.length<16||adminToken?.length<32||!webhookSecret||!adminToken)throw Error('PRIVATE_EXECUTION_CONFIGURATION_REQUIRED');
   const server=createServer(async(req,res)=>{
     const send=(status,value)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(value));};
@@ -11,7 +11,8 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
     const direct=req.method==='POST'&&req.url==='/api/v1/webhooks/tradingview';
     if(!direct&&!equal(req.headers.authorization,'Bearer '+adminToken))return send(401,{error:'Unauthorized'});
     if(req.method==='GET'&&req.url==='/incidents')return send(200,{incidents:engine.store.incidents()});
-    if(req.method==='GET'&&['/state/current','/state/hams'].includes(req.url))return send(200,engine.read(req.url.split('/').at(-1)));
+    if(req.method==='GET'&&rsiOnly&&req.url==='/state/rsi-kernal')return send(200,engine.read('current'));
+    if(req.method==='GET'&&!rsiOnly&&['/state/current','/state/hams'].includes(req.url))return send(200,engine.read(req.url.split('/').at(-1)));
     if(req.method!=='POST'||(!direct&&!['/control','/tick'].includes(req.url)))return send(404,{error:'Not found'});
     try{
       let size=0;const parts=[];for await(const chunk of req){size+=chunk.length;if(size>16384)return send(413,{error:'Request too large'});parts.push(chunk);}
@@ -19,6 +20,7 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
       if(direct){
         if(!equal(body.secret,body.metadata?.diagnostic===true?deliveryCredential(webhookSecret):webhookSecret))return send(401,{error:'Unauthorized'});
         if(body.metadata?.diagnostic===true){
+          if(rsiOnly)return send(422,{error:'Unsupported paper strategy'});
           if(body.strategyId!=='independent_delivery_check_v1'||body.metadata.niftyPaper||body.metadata.hamsFinalPaper||body.metadata.btcPaper||body.metadata.ribbonPaper)return send(422,{error:'Invalid delivery check'});
           return send(202,{...engine.store.probe(body.signalId),mode:'SHADOW',realOrdersEnabled:false,executionComplete:false,diagnostic:true});
         }
@@ -28,7 +30,8 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
         return send(202,{...receipt,mode:'SHADOW',realOrdersEnabled:false,executionComplete:false});
       }
       if(req.url==='/tick'){if(!allowSynthetic)return send(403,{error:'Synthetic input disabled'});engine.tick(body);return send(200,{processed:true});}
-      if(!['current','hams'].includes(body.strategy))return send(422,{error:'Unknown strategy'});
+      if(rsiOnly&&body.strategy!=='rsi-kernal'||!rsiOnly&&!['current','hams'].includes(body.strategy))return send(422,{error:'Unknown strategy'});
+      if(rsiOnly)body.strategy='current';
       engine.control(body.strategy,body);return send(200,{saved:true,mode:'SHADOW'});
     }catch(error){const code=error?.code||error?.message;return send(code==='DUPLICATE_SIGNAL_CONFLICT'?409:/INVALID|STALE|UNKNOWN/.test(code)?422:503,{error:code==='DUPLICATE_SIGNAL_CONFLICT'?'Conflicting duplicate signal':code==='LOCAL_WRITER_FENCED'?'Execution ownership unavailable':'Request could not be durably accepted. Do not assume execution.'});}
   });
