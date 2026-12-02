@@ -32,7 +32,7 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
       if(rsiOnly&&body.strategy!=='rsi-kernal'||!rsiOnly&&!['current','hams'].includes(body.strategy))return send(422,{error:'Unknown strategy'});
       if(rsiOnly)body.strategy='current';
       engine.control(body.strategy,body);return send(200,{saved:true,mode:'SHADOW'});
-    }catch(error){const code=error?.code||error?.message;return send(code==='DUPLICATE_SIGNAL_CONFLICT'?409:/INVALID|STALE|UNKNOWN/.test(code)?422:503,{error:code==='DUPLICATE_SIGNAL_CONFLICT'?'Conflicting duplicate signal':code==='LOCAL_WRITER_FENCED'?'Execution ownership unavailable':'Request could not be durably accepted. Do not assume execution.'});}
+    }catch(error){const code=error?.code||error?.message;if(code==='RSI_FRESH_QUOTES_REQUIRED')return send(409,{error:'Fresh RSI quotes are required before enabling paper entries.'});return send(code==='DUPLICATE_SIGNAL_CONFLICT'?409:/INVALID|STALE|UNKNOWN/.test(code)?422:503,{error:code==='DUPLICATE_SIGNAL_CONFLICT'?'Conflicting duplicate signal':code==='LOCAL_WRITER_FENCED'?'Execution ownership unavailable':'Request could not be durably accepted. Do not assume execution.'});}
   });
   server.requestTimeout=5000;server.headersTimeout=6000;
   return server;

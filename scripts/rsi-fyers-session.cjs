@@ -4,6 +4,11 @@ const path=require('node:path');
 const SESSION_URL='https://trade-journal-migration.vercel.app/api/algo/rsi-kernal/session';
 const appIdPattern=/^[A-Za-z0-9]{5,76}-100$/;
 
+function requireFreshRsiQuotes(lastTickAt,now=Date.now()){
+  const age=now-Date.parse(lastTickAt);
+  if(!Number.isFinite(age)||age<0||age>5000)throw Error('RSI_FRESH_QUOTES_REQUIRED');
+}
+
 async function readSession(key,fetcher=fetch){
   if(!/^[a-f0-9]{64}$/.test(key??''))throw Error('RSI_SESSION_KEY_INVALID');
   const res=await fetcher(SESSION_URL,{method:'POST',redirect:'error',
@@ -61,4 +66,4 @@ if(require.main===module&&process.argv[2]==='feed'){
   });
   process.once('disconnect',()=>{stop?.();process.exit(0);});
 }
-module.exports={readSession,startSessionFeed};
+module.exports={readSession,startSessionFeed,requireFreshRsiQuotes};

@@ -2,9 +2,16 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {EventEmitter}=require('node:events');
-const {readSession,startSessionFeed}=require('./rsi-fyers-session.cjs');
+const {readSession,startSessionFeed,requireFreshRsiQuotes}=require('./rsi-fyers-session.cjs');
 const key='ab'.repeat(32);
 const session={appId:'ABCDE-100',accessToken:'fixture-token'};
+
+test('arming rejects missing, stale and future quotes',()=>{
+  const now=Date.parse('2026-12-02T05:00:00Z');
+  const at=offset=>new Date(now+offset).toISOString();
+  for(const value of [null,at(-5001),at(1)])assert.throws(()=>requireFreshRsiQuotes(value,now),/RSI_FRESH_QUOTES_REQUIRED/);
+  assert.doesNotThrow(()=>requireFreshRsiQuotes(at(-5000),now));
+});
 
 test('session fetch is fixed to the panel and rejects non-data apps or invalid tokens',async()=>{
   assert.deepEqual(await readSession(key,async (url,init)=>{

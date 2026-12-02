@@ -7,6 +7,7 @@ const {createIndependentPaperHttp}=require('./independent-paper-http.cjs');
 const {createWorkerDiagnostics}=require('./worker-diagnostics.cjs');
 const {observedRequest}=require('./paper-incident-report.cjs');
 const {createQuoteReceiver}=require('./rsi-quote-relay.cjs');
+const {requireFreshRsiQuotes,startSessionFeed}=require('./rsi-fyers-session.cjs');
 function startIndependentPaperRunner(env=process.env){
   const {INDEPENDENT_PAPER_MODE:mode,INDEPENDENT_PAPER_WEBHOOK_SECRET:webhookSecret,INDEPENDENT_PAPER_ADMIN_TOKEN:adminToken}=env;
   const rsiOnly=env.INDEPENDENT_PAPER_PROFILE==='RSI_KERNAL';
@@ -33,12 +34,16 @@ function startIndependentPaperRunner(env=process.env){
   const relay=relaySecret?createQuoteReceiver({secret:relaySecret,onTick:tick=>{try{acceptTick(tick);}catch(error){recordFailure({step:'feed.processing',code:error.code||'RSI_RELAY_TICK_FAILED',error});throw error;}}}):undefined;
   const diagnostics=createWorkerDiagnostics({emit:value=>console.error(JSON.stringify(value)),storagePath:path.dirname(file),secrets:()=>[webhookSecret,adminToken,sessionKey,relaySecret,env.INDEPENDENT_FYERS_TOKEN,env.INDEPENDENT_FYERS_SECRET,env.INDEPENDENT_STAGE_ADMIN_PASSWORD],context:()=>({mode:'SHADOW',stopped})});
   const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,feed:{configured:feedConfigured,lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
-  const server=createIndependentPaperHttp({engine:{...engine,health,control(...args){if(stopped)throw Error('EXECUTION_STOPPED');return engine.control(...args);}},webhookSecret,adminToken,allowSynthetic:env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:relay||env.stageRoutes,rsiOnly});
+  const server=createIndependentPaperHttp({engine:{...engine,health,control(strategy,change){
+    if(stopped)throw Error('EXECUTION_STOPPED');
+    if(rsiOnly&&change?.enabled===true)requireFreshRsiQuotes(lastTickAt);
+    return engine.control(strategy,change);
+  }},webhookSecret,adminToken,allowSynthetic:env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:relay||env.stageRoutes,rsiOnly});
   let feed;
   const recordFailure=value=>{const raw=String(value.code||'UNKNOWN'),code=/^[A-Z][A-Z0-9_]{0,99}$|^\d+$/.test(raw)?raw:'FEED_PROCESSING_FAILED';if(value.step==='feed.processing')stopped=true;const error=value.error||Object.assign(new Error(code),{code});lastFailure={at:new Date().toISOString(),step:value.step,code,error:diagnostics.errorInfo(error)};diagnostics.failure(value.step,error);};
   if(sessionKey){
     const required=()=>{const r=engine.read('current').state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);};
-    feed=require('./rsi-fyers-session.cjs').startSessionFeed({key:sessionKey,directory:path.dirname(file),required,onTick:acceptTick,onError:recordFailure});
+    feed=startSessionFeed({key:sessionKey,directory:path.dirname(file),required,onTick:acceptTick,onError:recordFailure});
   }else if(directFeed){
     const {startIndependentFeed}=require('./independent-paper-feed.cjs');
     const required=()=>[...new Set((rsiOnly?['current']:['current','hams']).flatMap(s=>{const r=engine.read(s).state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);}))];
