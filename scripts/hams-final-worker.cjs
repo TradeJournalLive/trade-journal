@@ -11,6 +11,7 @@ const { hamsPublicView } = require('./hams-public-view.cjs');
 const { createWorkerDiagnostics } = require('./worker-diagnostics.cjs');
 const { incidentReport, observedRequest, flushIncidentReports } = require('./paper-incident-report.cjs');
 const { paperFyersConnection } = require('./paper-fyers-connection.cjs');
+const { createQuoteSender } = require('./rsi-quote-relay.cjs');
 function loadAlgo(name) {
   const file=path.resolve(__dirname,`../app/lib/algo/${name}.ts`),copy=new Module(file,module);
   copy.require=id=>id.startsWith('./')?loadAlgo(id.slice(2)):require(id);
@@ -52,6 +53,37 @@ const storageError=(message,cause)=>new Error(message,{cause:cause||new Error('M
 function stopWorker(operation,error,nextStatus){diagnostics.stop(operation,error);status=nextStatus;stopped=true;}
 function retryPublish(error){publishFailures++;publishRetryAt=Date.now()+Math.min(5000,500*2**Math.min(publishFailures-1,4));status='STORAGE_RETRY';diagnostics.failure('snapshot.retry',error);}
 const quotes = new Map(), depths = new Map(), processed = new Set();
+let publishRsiQuotes,lastRsiAttempt=0,lastRsiWarning=-Infinity;
+function warnRsiRelay(code) {
+  const at=Date.now();
+  if(at-lastRsiWarning<60000)return;
+  lastRsiWarning=at;
+  console.warn(JSON.stringify({event:'RSI_QUOTE_RELAY',code}));
+}
+if(env.RSI_QUOTE_RELAY_SECRET||env.RSI_QUOTE_RELAY_ORIGIN){
+  try {
+    if(env.RSI_QUOTE_RELAY_ORIGIN!=='https://nodejs-1686001-6816137.cloudwaysnodeapps.com')
+      throw Error('UNAPPROVED_RSI_QUOTE_DESTINATION');
+    publishRsiQuotes=createQuoteSender({origin:env.RSI_QUOTE_RELAY_ORIGIN,secret:env.RSI_QUOTE_RELAY_SECRET,onError:warnRsiRelay});
+  } catch {warnRsiRelay('CONFIGURATION_INVALID');}
+}
+function forwardRsiQuotes() {
+  if(!publishRsiQuotes||!spot)return;
+  const received=Date.now();
+  if(received-lastRsiAttempt<250||spot.at>received||received-spot.at>5000)return;
+  lastRsiAttempt=received;
+  try{
+    const chain=[];
+    for(const c of master){
+      const q=quotes.get(c.id),quoteAt=Date.parse(q?.at);
+      if(!(quoteAt<=received&&received-quoteAt<=5000))continue;
+      const d=depths.get(c.id),depthAt=Date.parse(d?.depthAt);
+      const synced=depthAt<=received&&received-depthAt<=5000&&d.asks[0]?.price===q.ask&&d.bids[0]?.price===q.bid;
+      chain.push({...c,...q,...(synced?{asks:d.asks,bids:d.bids,depthAt:d.depthAt}:{})});
+    }
+    publishRsiQuotes({at:new Date(received).toISOString(),indexAt:new Date(spot.at).toISOString(),spot:spot.price,chain});
+  }catch{warnRsiRelay('SNAPSHOT_PREPARATION_FAILED');}
+}
 function audit(type, value) { fs.appendFileSync(path.join(directory, `${day(now())}.jsonl`), JSON.stringify({ at: now(), type, value })+'\n', { mode: 0o600 }); }
 function save() {
   if (!initialized || !claimed) return;
@@ -205,6 +237,7 @@ function onMessage(message) {
         else if (Number(r.bid_price)>0 && Number(r.ask_price)>=Number(r.bid_price)) quotes.set(r.symbol,{ at:new Date(t).toISOString(),bid:Number(r.bid_price),ask:Number(r.ask_price),bidSize:Number(r.bid_size),askSize:Number(r.ask_size) });
       }
       if (spot && Date.now()-spot.at <= 5000) feedAt = new Date(spot.at).toISOString();
+      forwardRsiQuotes();
       guardOwnershipPause();
       if (!executionAllowed()) continue;
       if (!state.rulesV2 && state.position && r.symbol === state.position.contract.id) {
