@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {Readable}=require('node:stream');
 const {createQuoteReceiver,createQuoteSender,signature}=require('./rsi-quote-relay.cjs');
 const secret='ab'.repeat(32),now=Date.parse('2026-12-02T05:30:00.000Z');
-const tick={at:new Date(now).toISOString(),spot:25600,chain:[]};
+const tick={at:new Date(now).toISOString(),indexAt:new Date(now).toISOString(),spot:25600,chain:[]};
 
 test('only signed fresh snapshots enter the RSI worker',async()=>{
   const received=[];
@@ -19,6 +19,7 @@ test('only signed fresh snapshots enter the RSI worker',async()=>{
   assert.equal(await send({...tick,spot:1},secret,signature(secret,JSON.stringify(tick))),401);
   assert.equal(await send({...tick,at:new Date(now-5001).toISOString()}),422);
   assert.equal(await send({...tick,at:new Date(now+1).toISOString()}),422);
+  assert.equal(await send({...tick,indexAt:new Date(now-5001).toISOString()}),422);
   assert.equal(await send(tick),204);
   assert.equal(await send(tick),409);
   assert.deepEqual(received,[tick]);

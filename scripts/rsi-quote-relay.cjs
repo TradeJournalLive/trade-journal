@@ -20,8 +20,9 @@ function createQuoteReceiver({secret,onTick,clock=Date.now}){
     const body=Buffer.concat(parts);
     if(!timingSafeEqual(Buffer.from(provided,'hex'),Buffer.from(signature(secret,body),'hex')))return finish(401);
     let tick;try{tick=JSON.parse(body);}catch{return finish(422);}
-    const now=clock(),at=Date.parse(tick?.at);
+    const now=clock(),at=Date.parse(tick?.at),indexAt=Date.parse(tick?.indexAt);
     if(!Number.isFinite(at)||at>now||now-at>MAX_AGE||!Number.isFinite(tick.spot)||tick.spot<=0||
+      !Number.isFinite(indexAt)||indexAt>at||now-indexAt>MAX_AGE||
       !Array.isArray(tick.chain)||tick.chain.length>150)return finish(422);
     if(at<=lastAt)return finish(409);
     onTick(tick);
