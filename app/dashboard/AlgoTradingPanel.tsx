@@ -10,6 +10,7 @@ import OptionsChain from "./OptionsChain";
 import BrokerReadinessAlert from "./BrokerReadinessAlert";
 import GoogleSheetsConnection from "./GoogleSheetsConnection";
 import HistoryDatePicker from "./HistoryDatePicker";
+import RsiKernalSignals from "./RsiKernalSignals";
 import SignalExecutionTable from "./SignalExecutionTable";
 import { signalGroup, signalGroups } from "../lib/algo/signalGroups";
 
@@ -322,7 +323,7 @@ export default function AlgoTradingPanel() {
   const [paperPositions, setPaperPositions] = useState<PaperPosition[]>([]);
   const [savedStrategyName, setSavedStrategyName] = useState("NIFTY EMA Protection");
   const [webhookSecretVisible, setWebhookSecretVisible] = useState(false);
-  const [signalMarket, setSignalMarket] = useState("NIFTY");
+  const [signalMarket, setSignalMarket] = useState("NIFTY_HAMS");
   const [signalDate, setSignalDate] = useState(() => new Date(Date.now() + 19800000).toISOString().slice(0, 10));
   const [dhanClientId, setDhanClientId] = useState("");
   const [dhanAccessToken, setDhanAccessToken] = useState("");
@@ -1047,15 +1048,17 @@ export default function AlgoTradingPanel() {
   function renderSettings() { return <div className="grid gap-4 xl:grid-cols-2"><div className="algo-os-card"><h3>Platform Settings</h3><div className="algo-rule-list"><div><span>Default mode</span><b>Paper first</b></div><div><span>Market</span><b>India</b></div><div><span>Initial instruments</span><b>NIFTY, BANKNIFTY, FINNIFTY</b></div><div><span>Emergency control</span><b>Always visible</b></div></div></div><div className="algo-os-card"><h3>Security</h3><p>Live broker tokens must never be exposed in the frontend.</p><button type="button" onClick={() => setStatus("Security reminder: implement encrypted credential storage before live broker execution.")} className="algo-action secondary wide">Run security checklist</button></div></div>; }
   function renderSignalWorkspace() {
     const webhookUrl = "/api/v1/webhooks/tradingview";
+    const isRsi = signalMarket === "RSI_KERNAL";
     const filtered = signalEvents.filter(event => signalGroup(event.signal) === signalMarket);
     return <div className="space-y-5">
       <GoogleSheetsConnection />
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
         <div role="tablist" aria-label="Signal instruments" className="flex flex-wrap gap-2">{signalGroups.map(([id, label]) => <button type="button" key={id} role="tab" aria-selected={signalMarket === id} onClick={() => setSignalMarket(id)} className={`algo-action ${signalMarket === id ? "primary" : "secondary"}`}>{label}</button>)}</div>
-        <button type="button" onClick={() => void refreshSignalLog()} disabled={signalLogLoading} className="algo-action secondary">{signalLogLoading ? "Refreshing..." : "Refresh"}</button>
+        {!isRsi && <button type="button" onClick={() => void refreshSignalLog()} disabled={signalLogLoading} className="algo-action secondary">{signalLogLoading ? "Refreshing..." : "Refresh"}</button>}
       </div>
-      <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-500"><span>{webhookConnected ? "Connection saved" : "Connection required"}</span><span>{filtered.length} loaded signals</span><span>Last checked: {signalLogLastChecked || "--"}</span></div>
       <HistoryDatePicker label="Received date · IST" value={signalDate} onChange={value => { setSignalEvents([]); setSignalDate(value); }} />
+      {isRsi ? <RsiKernalSignals date={signalDate} /> : <>
+      <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-500"><span>{webhookConnected ? "Connection saved" : "Connection required"}</span><span>{filtered.length} loaded signals</span><span>Last checked: {signalLogLastChecked || "--"}</span></div>
       {signalLogError && <p role="alert" className="text-sm text-red-600">{signalLogError}</p>}
       <SignalExecutionTable events={filtered} />
       <details open={!webhookConnected} className="border-t border-slate-200 py-4"><summary className="cursor-pointer text-sm font-semibold">TradingView connection</summary><div className="mt-4 space-y-3">
@@ -1063,6 +1066,7 @@ export default function AlgoTradingPanel() {
         <label className="block text-sm">Webhook secret<input type="password" value={tvTestSecret} onChange={event => setTvTestSecret(event.target.value)} placeholder={webhookConnected ? "Saved connection" : "Your existing webhook secret"} className="mt-1 block w-full rounded-md border border-slate-200 bg-white p-2" /></label>
         <div className="flex flex-wrap gap-2"><button type="button" onClick={() => void refreshSignalLog()} disabled={signalLogLoading} className="algo-action primary">{webhookConnected ? "Check connection" : "Save connection"}</button>{!webhookConnected && <button type="button" onClick={() => void recoverSignalConnection()} disabled={signalLogLoading || !tvTestSecret.trim()} className="algo-action secondary">{signalLogLoading ? "Recovering..." : "Recover existing setup"}</button>}<button type="button" onClick={() => void navigator.clipboard?.writeText(`${window.location.origin}${webhookUrl}`)} className="algo-action secondary">Copy webhook URL</button></div>
       </div></details>
+      </>}
     </div>;
   }
   function renderAdmin() { return <div className="grid gap-4 xl:grid-cols-2"><div className="algo-os-card"><h3>Admin</h3><div className="algo-rule-list"><div><span>Users</span><b>Planned</b></div><div><span>Broker audit</span><b>Planned</b></div><div><span>Webhook audit</span><b>Planned</b></div></div></div><div className="algo-os-card"><h3>System Health</h3><div className="algo-rule-list"><div><span>Market data</span><b>Pending</b></div><div><span>Queue</span><b>Not configured</b></div><div><span>Execution service</span><b>Frontend scaffold</b></div></div></div></div>; }
