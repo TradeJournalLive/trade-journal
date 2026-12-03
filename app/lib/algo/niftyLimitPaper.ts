@@ -11,6 +11,9 @@ export type RecoverySizing = { version: 1; baseLots: number; lossToRecover: numb
 export type IndiaVixObservation = { value: number; at: string };
 export type LimitPosition = BreakoutTiming & { indiaVix?: IndiaVixObservation; sizing?: RecoverySizing; contract: LimitQuote; signalId: string; signalClosedAt: string; receivedAt: string; openedAt: string; entry: number; stop: number; target: number; quantity: number; lots: number; ruleVersion: 2; orderType: "LIMIT"; entryLimit: number };
 export type LimitTrade = LimitPosition & { exit: number; closedAt: string; reason: string; pnl: number; grossPnl: number; costs: ReturnType<typeof optionCosts>; exitLimit: number; exitOrderType?: "LIMIT" | "MARKET"; reconstruction?: import("./paperReconciliation").ReconstructionEvidence };
+export type LimitOrderPreview =
+  | { kind: "ENTRY"; side: "BUY"; signalId: string; contract: string; orderType: "LIMIT"; quantity: number; lots: number; limit: number; at: string; breakoutDeadline?: string }
+  | { kind: "EXIT"; side: "SELL"; signalId: string; contract: string; orderType: "LIMIT" | "MARKET"; quantity: number; limit: number; reason: string; at: string };
 export type LimitState = { version: 2; startedAt: string; enabled: boolean; balance: number; nextLots: number; lossCycleFrom?: string; lossCycle?: NiftyLossCycle; capitalReset?: NiftyCapitalReset; position: LimitPosition | null; trades: LimitTrade[]; setup: Setup | null; seen: string[]; decisions: { id: string; receivedAt: string; decidedAt: string; status: string; reason: string }[]; ticks: { at: string; price: number; high?:number; low?:number }[]; pendingExit: { reason: string; limit: number } | null; emergency?: { id: string; requestedAt: string; pending: boolean; completedAt?: string }; status: string; mark: number | null; rangeFilter: boolean; interval: number };
 const time = (at: string) => Date.parse(at);
 const round = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -153,7 +156,7 @@ export function observeLimitIndex(ticks: LimitState["ticks"], at: string, spot: 
     : [...ticks,{at,price:spot,high:spot,low:spot}];
   return next.filter(t=>time(at)-time(t.at)<=35*60000);
 }
-export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation }, breakoutGraceMs=0, allowLateEntry=false): LimitState {
+export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation }, breakoutGraceMs=0, allowLateEntry=false, observeOrder?: (intent: LimitOrderPreview) => void): LimitState {
   const s=structuredClone(previous),at=tick.at,session=istSession(at),last=s.ticks.at(-1);
   if(!positive(tick.spot)||!Number.isFinite(time(at))||(last&&time(at)<=time(last.at)))return s;
   startNiftyLossCycle(s,at);
@@ -192,6 +195,7 @@ export function markLimitPaper(previous: LimitState, tick: { at: string; spot: n
     const reason=emergency?"EMERGENCY_MARKET_EXIT":session.day!==istSession(p.openedAt).day||session.minute>=limitRules.end?"TIME_EXIT":q&&q.bid<=p.stop?"PREMIUM_SL":q&&q.bid>=p.target?"PREMIUM_TARGET":opposite?"OPPOSITE_BREAKOUT":null;
     if(reason&&q&&!s.pendingExit)s.pendingExit={reason,limit:Math.max(0.05,round(q.bid-limitRules.allowance))};
     if(s.pendingExit&&q){
+      observeOrder?.({kind:"EXIT",side:"SELL",signalId:p.signalId,contract:p.contract.id,orderType:emergency?"MARKET":"LIMIT",quantity:p.quantity,limit:emergency?0:s.pendingExit.limit,reason:emergency?"EMERGENCY_MARKET_EXIT":s.pendingExit.reason,at});
       const fill=limitFill(q,p.quantity,"SELL",emergency?0.05:s.pendingExit.limit,at);
       if(fill){
         const costs=optionCosts(p.entry,fill.price,p.quantity),grossPnl=(fill.price-p.entry)*p.quantity,pnl=round(grossPnl-costs.total);
@@ -224,6 +228,7 @@ export function markLimitPaper(previous: LimitState, tick: { at: string; spot: n
     const lots=sizing.selectedLots,quantity=lots*contract.lotSize;
     const sizeReason=sizing.version===2?`Cycle loss left ₹${sizing.lossToRecover.toFixed(2)}; next size ${lots} lot(s).`:`Sizing: max(base ${sizing.baseLots}, recovery ${sizing.recoveryLots}); loss to recover ₹${sizing.lossToRecover.toFixed(2)}; estimated target net ₹${sizing.estimatedTargetNet.toFixed(2)}.`;
     if(contract.ask*quantity+20>s.balance){decision(s,setup,at,"INSUFFICIENT_VIRTUAL_CAPITAL",`${sizeReason} Available virtual cash cannot fund the premium.`);s.setup=null;return s;}
+    observeOrder?.({kind:"ENTRY",side:"BUY",signalId:setup.id,contract:contract.id,orderType:"LIMIT",quantity,lots,limit,at,breakoutDeadline:setup.breakoutDeadline});
     const fill=limitFill(contract,quantity,"BUY",limit,at);
     if(fill){
       if(fill.price*quantity+20>s.balance){decision(s,setup,at,"INSUFFICIENT_VIRTUAL_CAPITAL","The full premium exceeds available virtual cash.");s.setup=null;return s;}

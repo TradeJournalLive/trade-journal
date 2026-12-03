@@ -1,0 +1,26 @@
+{
+  "startedAt": "2026-12-04T03:59:00Z",
+  "events": [
+    { "kind": "tick", "at": "2026-12-04T04:00:00Z", "spot": 22500, "chain": [] },
+    {
+      "kind": "signal",
+      "at": "2026-12-04T04:00:01Z",
+      "payload": {
+        "strategyId": "nifty_hams_final_3m_v1", "signalId": "synthetic-buy",
+        "symbol": "NSE:NIFTY", "action": "BUY", "timeframe": "3",
+        "automation": { "enabled": false, "mode": "PAPER" },
+        "metadata": { "hamsFinalPaper": { "kind": "SIGNAL", "high": "22510", "low": "22490", "barOpen": "2026-12-04T03:57:00Z" } }
+      }
+    },
+    {
+      "kind": "tick", "at": "2026-12-04T04:00:02Z", "spot": 22511,
+      "chain": [{ "id": "NSE:NIFTY26DEC22500CE", "expiry": "2026-12-29", "strike": 22500, "side": "CE", "lotSize": 65,
+        "at": "2026-12-04T04:00:02Z", "bid": 99, "ask": 100, "bidSize": 500, "askSize": 500 }]
+    },
+    {
+      "kind": "tick", "at": "2026-12-04T04:00:03Z", "spot": 22512,
+      "chain": [{ "id": "NSE:NIFTY26DEC22500CE", "expiry": "2026-12-29", "strike": 22500, "side": "CE", "lotSize": 65,
+        "at": "2026-12-04T04:00:03Z", "bid": 200, "ask": 201, "bidSize": 500, "askSize": 500 }]
+    }
+  ]
+}
