@@ -29,8 +29,26 @@ function startIndependentPaperRunner(env=process.env){
   const engine=createIndependentPaperEngine({file,owner:crypto.createHash('sha256').update(webhookSecret).digest('hex'),currentStrategyId:rsiOnly?'nifty_rsi_kernal_1m_v1':env.INDEPENDENT_CURRENT_STRATEGY_ID||'nifty_paper_feed_v1',rsiOnly});
   let stopped=false,lastFailure=null,lastTickAt=null,tickCount=0,maxTickMs=0;
   let feedBootstrap=directError?'CONFIGURATION_INCOMPLETE':'NOT_CONFIGURED';
+  let optionQuotes={freshCalls:0,freshPuts:0,checkedAt:null};
+  const onTick=tick=>{
+    if(stopped)return;
+    const start=performance.now();
+    engine.tick(tick);
+    maxTickMs=Math.max(maxTickMs,performance.now()-start);
+    lastTickAt=tick.at;tickCount++;
+    if(!rsiOnly)return;
+    const now=Date.now();
+    let freshCalls=0,freshPuts=0;
+    for(const quote of tick.chain||[]){
+      const age=now-Date.parse(quote.at);
+      if(!Number.isFinite(age)||age<0||age>5000||!(quote.bid>0&&Number.isFinite(quote.ask)&&quote.ask>=quote.bid))continue;
+      if(quote.side==='CE')freshCalls++;
+      if(quote.side==='PE')freshPuts++;
+    }
+    optionQuotes={freshCalls,freshPuts,checkedAt:new Date(now).toISOString()};
+  };
   const diagnostics=createWorkerDiagnostics({emit:value=>console.error(JSON.stringify(value)),storagePath:path.dirname(file),secrets:()=>[webhookSecret,adminToken,sessionKey,env.RSI_QUOTE_RELAY_SECRET,env.INDEPENDENT_FYERS_TOKEN,env.INDEPENDENT_FYERS_SECRET,env.INDEPENDENT_STAGE_ADMIN_PASSWORD],context:()=>({mode:'SHADOW',stopped})});
-  const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,feed:{configured:Boolean(sessionKey||directFeed),source:sessionKey?'FYERS_DIRECT_PANEL_SESSION':directRequested?'FYERS_DIRECT':'NONE',bootstrap:feedBootstrap,...(directError?{configurationError:directError,missing:missingDirect}:{}),lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
+  const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,feed:{configured:Boolean(sessionKey||directFeed),source:sessionKey?'FYERS_DIRECT_PANEL_SESSION':directRequested?'FYERS_DIRECT':'NONE',bootstrap:feedBootstrap,...(directError?{configurationError:directError,missing:missingDirect}:{}),lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs,...(rsiOnly?{optionQuotes}: {})},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
   const server=createIndependentPaperHttp({engine:{...engine,health,control(strategy,change){if(stopped)throw Error('EXECUTION_STOPPED');if(rsiOnly&&change?.enabled===true){const age=Date.now()-Date.parse(lastTickAt);if(!Number.isFinite(age)||age<0||age>5000)throw Error('RSI_FRESH_QUOTES_REQUIRED');}return engine.control(strategy,change);}},webhookSecret,adminToken,allowSynthetic:!rsiOnly&&env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:env.stageRoutes,rsiOnly});
   let feed;
   const recordFailure=value=>{const raw=String(value.code||'UNKNOWN'),code=/^[A-Z][A-Z0-9_]{0,99}$|^\d+$/.test(raw)?raw:'FEED_PROCESSING_FAILED';if(value.step==='feed.processing')stopped=true;const error=value.error||Object.assign(new Error(code),{code});lastFailure={at:new Date().toISOString(),step:value.step,code,error:diagnostics.errorInfo(error)};diagnostics.failure(value.step,error);};
@@ -40,14 +58,14 @@ function startIndependentPaperRunner(env=process.env){
     const required=()=>{const r=engine.read('current').state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);};
     const stop=startSessionFeed({key:sessionKey,directory:path.dirname(file),required,onTick:tick=>{
       if(stopped)return;
-      const start=performance.now();engine.tick(tick);maxTickMs=Math.max(maxTickMs,performance.now()-start);lastTickAt=tick.at;tickCount++;feedBootstrap='RECEIVING_QUOTES';
+      onTick(tick);feedBootstrap='RECEIVING_QUOTES';
     },onError:failure=>{feedBootstrap='PANEL_SESSION_FEED_ERROR';recordFailure(failure);}});
     feed=Promise.resolve(stop);
   }else if(directFeed){
     feedBootstrap='STARTING';
     const {startIndependentFeed}=require('./independent-paper-feed.cjs');
     const required=()=>[...new Set((rsiOnly?['current']:['current','hams']).flatMap(s=>{const r=engine.read(s).state.rules;return [r.position?.contract.id,r.setup?.attempt?.contractId,r.setup?.prepared?.contractId].filter(Boolean);}))];
-    feed=startIndependentFeed({appId:env.INDEPENDENT_FYERS_APP_ID,accessToken:env.INDEPENDENT_FYERS_TOKEN,directory:path.dirname(file),required,request:(url,init)=>observedRequest(diagnostics,'FYERS','fyers.http',url,init),onTick:tick=>{if(!stopped){const start=performance.now();engine.tick(tick);maxTickMs=Math.max(maxTickMs,performance.now()-start);lastTickAt=tick.at;tickCount++;}},onError:recordFailure}).then(stop=>{feedBootstrap='SUBSCRIPTION_STARTED';return stop;}).catch(error=>{feedBootstrap='FAILED';const code=String(error.code)==='-15'?'FYERS_INVALID_ACCESS_TOKEN':error.code||'FYERS_FEED_START_FAILED';recordFailure({step:'feed.start',code,error});return null;});
+    feed=startIndependentFeed({appId:env.INDEPENDENT_FYERS_APP_ID,accessToken:env.INDEPENDENT_FYERS_TOKEN,directory:path.dirname(file),required,request:(url,init)=>observedRequest(diagnostics,'FYERS','fyers.http',url,init),onTick,onError:recordFailure}).then(stop=>{feedBootstrap='SUBSCRIPTION_STARTED';return stop;}).catch(error=>{feedBootstrap='FAILED';const code=String(error.code)==='-15'?'FYERS_INVALID_ACCESS_TOKEN':error.code||'FYERS_FEED_START_FAILED';recordFailure({step:'feed.start',code,error});return null;});
   }
   const timer=setInterval(()=>{if(stopped)return;try{engine.renew();engine.watchdog();}catch(error){stopped=true;recordFailure({step:'local.renewal_or_watchdog',code:error.code||'LOCAL_PERSISTENCE_FAILURE',error});}},1000);
   timer.unref();server.listen(Number(env.PORT||3019),'127.0.0.1');
