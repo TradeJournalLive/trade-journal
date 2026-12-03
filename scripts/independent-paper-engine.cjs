@@ -17,13 +17,17 @@ function changedRecords(before,after,strategy,at){
 }
 function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto.randomUUID(),initialStates={},currentStrategyId=ids.current,rsiOnly=false}){
   const strategies=rsiOnly?['current']:['current','hams'];
-  const store=new IndependentPaperStore(file,owner,{clock}),writer=store.claim(workerId),startedAt=stamp(clock());
+  const store=new IndependentPaperStore(file,owner,{clock,rsiOnly}),writer=store.claim(workerId),startedAt=stamp(clock());
   for(const strategy of strategies){
-    const rules=initialStates[strategy]||core.newLimitState(startedAt,strategy==='current'?1:3,strategy==='current',false);
+    const rules=initialStates[strategy]||core.newLimitState(startedAt,strategy==='current'?1:3,strategy==='current'&&!rsiOnly,false);
     // Explicitly isolated shadow accounts; production balances are never imported implicitly.
     rules.lossCycleFrom??=cycle.niftyFreshSessionAt;cycle.startNiftyLossCycle(rules,startedAt);
     store.initialize(strategy,{rules,review:null,feedAt:null,activeQuoteAt:null,sessionInterrupted:false});
     const saved=store.read(strategy).state;
+    if(rsiOnly&&saved.rules.rangeFilter===true){
+      if(saved.rules.enabled||saved.rules.position||saved.rules.setup||saved.rules.pendingExit||saved.review){store.release(writer);store.close();throw issue('RSI_RULES_UPGRADE_REQUIRES_DISABLED_FLAT_STATE');}
+      store.advance(strategy,writer,state=>({state:{...state,rules:{...state.rules,rangeFilter:false}},records:[]}));
+    }
     if(saved.rules.position||saved.rules.setup)pause(strategy,'WORKER_RESTART','The worker restarted with a position or pending setup. The unobserved price path requires review.',startedAt);
   }
   function step(strategy,fn,signal=false){return store.advance(strategy,writer,(state,input)=>{const before=structuredClone(state),next=fn(state,input);return {state:next,records:changedRecords(before,next,strategy,stamp(clock()))};},{signal});}

@@ -7,9 +7,9 @@ const issue=code=>Object.assign(new Error(code),{code});
 
 // One local, fenced writer; this is not cross-server failover or a broker order engine.
 class IndependentPaperStore {
-  constructor(file,owner,{clock=Date.now,mode='SHADOW'}={}) {
+  constructor(file,owner,{clock=Date.now,mode='SHADOW',rsiOnly=false}={}) {
     if(!owner||mode!=='SHADOW')throw issue('SHADOW_MODE_REQUIRED');
-    this.owner=owner;this.clock=clock;this.mode=mode;
+    this.owner=owner;this.clock=clock;this.mode=mode;this.rsiOnly=rsiOnly;
     fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
     this.db=new DatabaseSync(file);fs.chmodSync(file,0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250;
@@ -31,7 +31,7 @@ class IndependentPaperStore {
   tx(fn){this.db.exec('BEGIN IMMEDIATE');try{const value=fn();if(value?.then)throw issue('ASYNC_REDUCER_FORBIDDEN');this.db.exec('COMMIT');return value;}catch(error){try{this.db.exec('ROLLBACK');}catch{}throw error;}}
   validStrategy(strategy){if(!strategies.has(strategy))throw issue('UNKNOWN_PAPER_STRATEGY');}
   initialize(strategy,state){this.validStrategy(strategy);this.validate(state,strategy);this.db.prepare('INSERT OR IGNORE INTO states VALUES(?,0,?)').run(strategy,JSON.stringify(state));}
-  validate(state,strategy){const r=state?.rules;if(!r||r.version!==2||r.interval!==(strategy==='current'?1:3)||r.rangeFilter!==(strategy==='current')||!Number.isFinite(r.balance)||!Array.isArray(r.trades)||!Array.isArray(r.ticks)||!Array.isArray(r.seen)||!Array.isArray(r.decisions))throw issue('INVALID_EXECUTION_STATE');}
+  validate(state,strategy){const r=state?.rules;if(!r||r.version!==2||r.interval!==(strategy==='current'?1:3)||r.rangeFilter!==(strategy==='current'&&!this.rsiOnly)||!Number.isFinite(r.balance)||!Array.isArray(r.trades)||!Array.isArray(r.ticks)||!Array.isArray(r.seen)||!Array.isArray(r.decisions))throw issue('INVALID_EXECUTION_STATE');}
   read(strategy){this.validStrategy(strategy);const row=this.db.prepare('SELECT revision,body FROM states WHERE strategy=?').get(strategy);return row?{revision:row.revision,state:JSON.parse(row.body)}:null;}
   claim(worker,ttl=15000){if(!worker||ttl!==15000)throw issue('INVALID_LOCAL_WRITER');return this.tx(()=>{const previous=this.db.prepare('SELECT * FROM writer WHERE id=1').get(),now=this.clock();if(previous&&previous.expires>now)throw issue('LOCAL_WRITER_ALREADY_ACTIVE');const epoch=(previous?.epoch||0)+1;this.db.prepare('INSERT INTO writer VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,epoch=excluded.epoch,expires=excluded.expires').run(worker,epoch,now+ttl);return {worker,epoch};});}
   assertWriter(token){const row=this.db.prepare('SELECT * FROM writer WHERE id=1').get();if(!row||row.worker!==token?.worker||row.epoch!==token?.epoch||row.expires<=this.clock())throw issue('LOCAL_WRITER_FENCED');}
