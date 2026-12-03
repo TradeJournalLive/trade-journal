@@ -46,6 +46,11 @@ test('live endpoint requires operator and exact origin; never uses a FYERS fetch
     return response;
   }
   const endpoint = '/live/rehearsal/check';
+  const health = await request('/health', 'GET');
+  assert.equal(health.statusCode, 200);
+  assert.match(health.body, /Startup order rehearsal: PASSED \(6 checks passed; zero broker requests\)/);
+  assert.match(health.body, /Order submission disabled/);
+  assert.equal(requests, 0);
   assert.equal((await request(endpoint, 'POST', { origin })).statusCode, 401);
   assert.equal((await request(endpoint, 'POST', { authorization })).statusCode, 403);
   assert.equal((await request(endpoint, 'POST', { authorization, origin: 'https://other.test' })).statusCode, 403);

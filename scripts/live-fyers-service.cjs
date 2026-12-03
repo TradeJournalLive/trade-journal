@@ -96,8 +96,15 @@ async function createService(env, { fetcher = fetch } = {}) {
   const origin = new URL(env.LIVE_FYERS_REDIRECT_URL).origin;
   let brokerCheck;
   let orderRehearsal;
+  const rehearse = () => {
+    orderRehearsal ??= runOrderRehearsal(dir)
+      .catch(() => ({ status: 'FAILED', checks: [], failedStep: 'PRIVATE_JOURNAL_CLEANUP' }))
+      .finally(() => { orderRehearsal = undefined; });
+    return orderRehearsal;
+  };
   if (!env.LIVE_FYERS_DATA_DIR) await probeStorage(homedir());
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const startupRehearsal = await rehearse();
   return createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -106,7 +113,11 @@ async function createService(env, { fetcher = fetch } = {}) {
     const finish = (code, message) => { res.statusCode = code; res.end(message); };
     try {
       const url = new URL(req.url, origin);
-      if (url.pathname === '/health' && req.method === 'GET') return finish(200, 'FYERS live connection service. Read-only connection, diagnostic webhook and simulated order check ready. Order submission disabled.');
+      if (url.pathname === '/health' && req.method === 'GET') return finish(200, [
+        'FYERS live connection service. Read-only connection and diagnostic webhook ready.',
+        'Startup order rehearsal: ' + startupRehearsal.status + ' (' + startupRehearsal.checks.length + ' checks passed; zero broker requests).',
+        'Order submission disabled.'
+      ].join('\n'));
       if (url.pathname === '/live/tradingview/diagnostic' && req.method === 'POST') {
         try { return finish(...await acceptDiagnostic(req, dir, env.LIVE_TRADINGVIEW_TEST_SECRET)); }
         catch { return finish(503, 'Diagnostic could not be stored.'); }
@@ -125,11 +136,7 @@ async function createService(env, { fetcher = fetch } = {}) {
       if (url.pathname === '/live/rehearsal/check' && req.method === 'POST') {
         if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        let result;
-        try {
-          orderRehearsal ??= runOrderRehearsal(dir).finally(() => { orderRehearsal = undefined; });
-          result = await orderRehearsal;
-        } catch { result = { status: 'FAILED', checks: [], failedStep: 'PRIVATE_JOURNAL_CLEANUP' }; }
+        const result = await rehearse();
         return finish(result.status === 'PASSED' ? 200 : 503, JSON.stringify({ ...result, synthetic: true,
           brokerRequests: 0, orderSubmission: false }, null, 2));
       }
