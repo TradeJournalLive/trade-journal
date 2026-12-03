@@ -23,6 +23,9 @@ export async function GET() {
       entriesEnabled: strategy.enabled,
       positionOpen: strategy.positionOpen,
       reviewRequired: strategy.reviewRequired === true,
+      controlsReady: health.paperControl?.available === true,
+      entriesReady: health.paperControl?.canEnable === true,
+      readinessReason: typeof health.paperControl?.reason === "string" ? health.paperControl.reason : null,
       lastQuoteAt: Number.isFinite(timestamp) && age >= 0 ? new Date(timestamp).toISOString() : null,
       fresh: age >= 0 && age <= 5000,
     }, { headers });
