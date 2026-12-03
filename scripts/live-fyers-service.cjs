@@ -6,6 +6,7 @@ const { join, isAbsolute } = require('node:path');
 const { homedir } = require('node:os');
 const { createLiveFyersAuth } = require('./live-fyers-auth.cjs');
 const { verifyPilotProtection } = require('./live-fyers-pilot-check.cjs');
+const { runOrderRehearsal } = require('./live-fyers-rehearsal-check.cjs');
 
 async function storeToken(directory, key, token) {
   const iv = randomBytes(12);
@@ -94,6 +95,7 @@ async function createService(env, { fetcher = fetch } = {}) {
   });
   const origin = new URL(env.LIVE_FYERS_REDIRECT_URL).origin;
   let brokerCheck;
+  let orderRehearsal;
   if (!env.LIVE_FYERS_DATA_DIR) await probeStorage(homedir());
   await mkdir(dir, { recursive: true, mode: 0o700 });
   return createServer(async (req, res) => {
@@ -104,7 +106,7 @@ async function createService(env, { fetcher = fetch } = {}) {
     const finish = (code, message) => { res.statusCode = code; res.end(message); };
     try {
       const url = new URL(req.url, origin);
-      if (url.pathname === '/health' && req.method === 'GET') return finish(200, 'FYERS live connection service. Read-only connection check and diagnostic route ready. Order submission disabled.');
+      if (url.pathname === '/health' && req.method === 'GET') return finish(200, 'FYERS live connection service. Read-only connection, diagnostic webhook and simulated order check ready. Order submission disabled.');
       if (url.pathname === '/live/tradingview/diagnostic' && req.method === 'POST') {
         try { return finish(...await acceptDiagnostic(req, dir, env.LIVE_TRADINGVIEW_TEST_SECRET)); }
         catch { return finish(503, 'Diagnostic could not be stored.'); }
@@ -119,6 +121,17 @@ async function createService(env, { fetcher = fetch } = {}) {
           if (error.code === 'ENOENT') return finish(404, 'No diagnostic alert received yet.');
           throw error;
         }
+      }
+      if (url.pathname === '/live/rehearsal/check' && req.method === 'POST') {
+        if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        let result;
+        try {
+          orderRehearsal ??= runOrderRehearsal(dir).finally(() => { orderRehearsal = undefined; });
+          result = await orderRehearsal;
+        } catch { result = { status: 'FAILED', checks: [], failedStep: 'PRIVATE_JOURNAL_CLEANUP' }; }
+        return finish(result.status === 'PASSED' ? 200 : 503, JSON.stringify({ ...result, synthetic: true,
+          brokerRequests: 0, orderSubmission: false }, null, 2));
       }
       if (['/live/fyers/check', '/live/fyers/pilot-check'].includes(url.pathname) && req.method === 'POST') {
         if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
@@ -178,7 +191,7 @@ async function createService(env, { fetcher = fetch } = {}) {
         res.setHeader('Referrer-Policy', 'same-origin');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; form-action 'self' https://api-t1.fyers.in");
-        return finish(200, '<!doctype html><meta charset="utf-8"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form><form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form><h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> <label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
+        return finish(200, '<!doctype html><meta charset="utf-8"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1><p>Real order submission disabled</p><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form><form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form><h2>Order rehearsal</h2><form action="/live/rehearsal/check" method="post"><button>Run simulated order check</button></form><h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> <label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
       }
       return finish(404, 'Not found.');
     } catch {
