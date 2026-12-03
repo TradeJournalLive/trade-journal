@@ -8,7 +8,7 @@ function quoteReader({contracts,onTick,required=()=>[],clock=Date.now}){
     for(const r of Array.isArray(message)?message:[message]){
       if(!r?.symbol)continue;const now=clock(),at=new Date(now).toISOString();
       if(r.type==='dp'){const depth=readDepth(r,at);if(depth)depths.set(r.symbol,depth);}
-      else{const time=Number(r.exch_feed_time)*1000;if(!fresh(time,now))continue;if(r.symbol===INDEX&&Number(r.ltp)>0)spot={price:Number(r.ltp),at:time};else if(Number(r.bid_price)>0&&Number(r.ask_price)>=Number(r.bid_price))quotes.set(r.symbol,{at:new Date(time).toISOString(),bid:Number(r.bid_price),ask:Number(r.ask_price),bidSize:Number(r.bid_size),askSize:Number(r.ask_size)});}
+      else{const time=Number(r.exch_feed_time)*1000;if(!fresh(time,now))continue;if(r.symbol===INDEX&&Number(r.ltp)>0)spot={price:Number(r.ltp),at:time};else if(Number(r.bid_price)>0&&Number(r.ask_price)>=Number(r.bid_price))quotes.set(r.symbol,{at:new Date(time).toISOString(),bid:Number(r.bid_price),ask:Number(r.ask_price),bidSize:Number(r.bid_size),askSize:Number(r.ask_size),ltp:Number(r.ltp)>0?Number(r.ltp):null,ltpAt:new Date(time).toISOString()});}
       if(!spot||!fresh(spot.at,now))continue;
       if(r.symbol!==INDEX&&!required().includes(r.symbol))continue;
       const chain=contracts().map(c=>{const q=quotes.get(c.id),d=depths.get(c.id);if(!q||!fresh(Date.parse(q.at),now))return {...c,at:'',bid:0,ask:0,bidSize:0,askSize:0};const matched=d&&fresh(Date.parse(d.depthAt),now)&&d.asks[0]?.price===q.ask&&d.bids[0]?.price===q.bid;return {...c,...q,...(matched?{...d,at:new Date(Math.max(Date.parse(q.at),Date.parse(d.depthAt))).toISOString()}:{})};});
