@@ -7,6 +7,7 @@ const { homedir } = require('node:os');
 const { createLiveFyersAuth } = require('./live-fyers-auth.cjs');
 const { verifyPilotProtection } = require('./live-fyers-pilot-check.cjs');
 const { runOrderRehearsal } = require('./live-fyers-rehearsal-check.cjs');
+const { createPilotApproval, previewHtml } = require('./live-fyers-pilot-approval.cjs');
 
 async function storeToken(directory, key, token) {
   const iv = randomBytes(12);
@@ -21,12 +22,15 @@ async function storeToken(directory, key, token) {
   }
 }
 
-async function checkBroker(directory, key, appId, fetcher) {
+async function readSavedToken(directory, key) {
   const data = await readFile(join(directory, 'fyers-live-token.enc'));
   if (data.length <= 28 || data.length > 16384) throw Error('INVALID_LIVE_TOKEN_FILE');
   const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
   decipher.setAuthTag(data.subarray(12, 28));
-  const token = Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
+  return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
+}
+
+async function checkBroker(token, appId, fetcher) {
   const checks = await Promise.all(['orders', 'positions'].map(async (name) => {
     try {
       const response = await fetcher('https://api-t1.fyers.in/api/v3/' + name, {
@@ -81,7 +85,7 @@ async function acceptDiagnostic(req, dir, secret) {
   return [202, 'Diagnostic received. Order submission disabled.'];
 }
 
-async function createService(env, { fetcher = fetch } = {}) {
+async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
   const dir = env.LIVE_FYERS_DATA_DIR || join(homedir(), '.fyers-live-private');
   const password = env.LIVE_OPERATOR_PASSWORD;
   if (!dir || !isAbsolute(dir) || !password || password.length < 24 ||
@@ -105,7 +109,18 @@ async function createService(env, { fetcher = fetch } = {}) {
   if (!env.LIVE_FYERS_DATA_DIR) await probeStorage(homedir());
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const startupRehearsal = await rehearse();
-  return createServer(async (req, res) => {
+  const readToken = () => readSavedToken(dir, key);
+  const readAccount = token => checkBroker(token, env.LIVE_FYERS_APP_ID, fetcher);
+  let pilot;
+  let pilotMessage = 'Order submission disabled. Pilot approval: locked.';
+  if (env.LIVE_FYERS_ONE_ORDER_PILOT === '1' && startupRehearsal.status === 'PASSED') {
+    try {
+      pilot = await createPilotApproval({ raw: env.LIVE_FYERS_PILOT_TICKET, dir, appId: env.LIVE_FYERS_APP_ID,
+        fetcher, readToken, readAccount, clock });
+      pilotMessage = 'Order submission requires one-time operator approval.';
+    } catch { pilotMessage = 'Order submission disabled. Pilot approval: configuration not verified.'; }
+  } else if (env.LIVE_FYERS_ONE_ORDER_PILOT === '1') pilotMessage = 'Order submission disabled. Startup rehearsal did not pass.';
+  const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -116,7 +131,7 @@ async function createService(env, { fetcher = fetch } = {}) {
       if (url.pathname === '/health' && req.method === 'GET') return finish(200, [
         'FYERS live connection service. Read-only connection and diagnostic webhook ready.',
         'Startup order rehearsal: ' + startupRehearsal.status + ' (' + startupRehearsal.checks.length + ' checks passed; zero broker requests).',
-        'Order submission disabled.'
+        pilotMessage
       ].join('\n'));
       if (url.pathname === '/live/tradingview/diagnostic' && req.method === 'POST') {
         try { return finish(...await acceptDiagnostic(req, dir, env.LIVE_TRADINGVIEW_TEST_SECRET)); }
@@ -140,6 +155,52 @@ async function createService(env, { fetcher = fetch } = {}) {
         return finish(result.status === 'PASSED' ? 200 : 503, JSON.stringify({ ...result, synthetic: true,
           brokerRequests: 0, orderSubmission: false }, null, 2));
       }
+      if (['/live/pilot/preview', '/live/pilot/submit'].includes(url.pathname) && req.method === 'POST') {
+        if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
+        if (!pilot) return finish(403, pilotMessage);
+        try {
+          if (url.pathname.endsWith('/preview')) {
+            const html = previewHtml(await pilot.preview());
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; form-action 'self'");
+            return finish(200, html);
+          }
+          if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+            return finish(415, 'Form data required.');
+          }
+          let size = 0;
+          const chunks = [];
+          for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 512) return finish(413, 'Form too large.');
+            chunks.push(chunk);
+          }
+          const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          if (params.size !== 2 || params.getAll('nonce').length !== 1 || params.getAll('confirmation').length !== 1) {
+            return finish(400, 'Invalid approval form.');
+          }
+          const result = await pilot.submit(params.get('nonce'), params.get('confirmation'));
+          return finish(result.acknowledged ? 202 : 409, [
+            result.acknowledged ? 'FYERS acknowledged order ' + result.order.brokerId : 'FYERS acknowledgement unavailable.',
+            'Check FYERS directly. Fill and broker-side protection are not verified. Do not retry.',
+            'Pilot order tag: ' + result.order.intent.brokerTag
+          ].join('\n'));
+        } catch (error) {
+          const reason = /^(?:PILOT_[A-Z_]+|INVALID_PILOT_[A-Z_]+|DUPLICATE_ORDER_INTENT|BROKER_SNAPSHOT_STALE)$/.test(error?.message)
+            ? error.message : 'PILOT_CHECK_UNAVAILABLE';
+          return finish(409, reason + '\nCheck the pilot status and FYERS before any further action.');
+        }
+      }
+      if (url.pathname === '/live/pilot/status' && req.method === 'GET') {
+        if (!pilot) return finish(200, pilotMessage);
+        const attempt = pilot.state();
+        return finish(200, attempt ? [
+          'Pilot status: ' + attempt.status,
+          'Order tag: ' + attempt.intent.brokerTag,
+          'Broker order ID: ' + (attempt.brokerId ?? 'unconfirmed'),
+          'Read the fill and protection directly in FYERS. No second pilot order is allowed.'
+        ].join('\n') : 'No pilot attempt recorded.');
+      }
       if (['/live/fyers/check', '/live/fyers/pilot-check'].includes(url.pathname) && req.method === 'POST') {
         if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
         const pilot = url.pathname.endsWith('/pilot-check');
@@ -160,7 +221,7 @@ async function createService(env, { fetcher = fetch } = {}) {
         }
         let result;
         try {
-          brokerCheck ??= checkBroker(dir, key, env.LIVE_FYERS_APP_ID, fetcher).finally(() => { brokerCheck = undefined; });
+          brokerCheck ??= readToken().then(readAccount).finally(() => { brokerCheck = undefined; });
           result = await brokerCheck;
         }
         catch { return finish(409, 'Saved session unavailable. Return to /live and reconnect FYERS.'); }
@@ -177,7 +238,7 @@ async function createService(env, { fetcher = fetch } = {}) {
           'Positions: ' + (positions.error || 'OK (' + positions.active + ' open)'),
           'Account observation: ' + (!verified ? 'UNVERIFIED' : orders.active || positions.active ? 'ACTIVITY PRESENT' : 'FLAT; NO WORKING ORDERS'),
           'This check does not confirm stop protection or authorize entries.',
-          'Order submission disabled.'
+          'Read-only check. No order was submitted.'
         ].join('\n'));
       }
       if (url.pathname === '/live/fyers/connect' && req.method === 'POST') {
@@ -192,19 +253,29 @@ async function createService(env, { fetcher = fetch } = {}) {
         const { accessToken } = await auth.exchange(session, url.searchParams.get('state'), url.searchParams.get('auth_code'));
         await storeToken(dir, key, accessToken);
         res.setHeader('Set-Cookie', '__Host-live-fyers=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0');
-        return finish(200, 'Live FYERS token saved. Order submission remains disabled.');
+        return finish(200, 'Live FYERS token saved. No order was submitted.');
       }
       if (url.pathname === '/live' && req.method === 'GET') {
         res.setHeader('Referrer-Policy', 'same-origin');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; form-action 'self' https://api-t1.fyers.in");
-        return finish(200, '<!doctype html><meta charset="utf-8"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1><p>Real order submission disabled</p><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form><form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form><h2>Order rehearsal</h2><form action="/live/rehearsal/check" method="post"><button>Run simulated order check</button></form><h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> <label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
+        const pilotControls = pilot ? '<form action="/live/pilot/preview" method="post"><button>Review one live order</button></form>' +
+          '<a href="/live/pilot/status">Pilot order status</a>' : '<p>Locked</p>';
+        return finish(200, '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FYERS Live Connection</title><h1>FYERS Live Connection</h1>' +
+          '<p>' + pilotMessage + '</p><form action="/live/fyers/connect" method="post"><button>Connect FYERS</button></form>' +
+          '<form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form>' +
+          '<h2>Order rehearsal</h2><form action="/live/rehearsal/check" method="post"><button>Run simulated order check</button></form>' +
+          '<h2>One-order pilot</h2>' + pilotControls +
+          '<h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> ' +
+          '<label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
       }
       return finish(404, 'Not found.');
     } catch {
       return finish(400, 'Connection could not be completed. Start a new sign-in.');
     }
   });
+  if (pilot) server.once('close', pilot.close);
+  return server;
 }
 
 async function probeStorage(home) {

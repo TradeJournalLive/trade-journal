@@ -3,13 +3,15 @@ const { DatabaseSync } = require('node:sqlite');
 const { startOrder, applyOrderEvent } = require('./live-order-state.cjs');
 
 // Run on a private persistent volume, not the deployment directory.
-function openOrderJournal(path) {
+function openOrderJournal(path, { singleIntent = false } = {}) {
   if (typeof path !== 'string' || !path.startsWith('/')) throw new Error('PERSISTENT_ORDER_PATH_REQUIRED');
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS order_state (id TEXT PRIMARY KEY, state TEXT NOT NULL)`);
+  if (singleIntent) db.exec('CREATE UNIQUE INDEX IF NOT EXISTS order_state_one_intent ON order_state ((1))');
   const read = db.prepare('SELECT state FROM order_state WHERE id=?');
-  const insert = db.prepare('INSERT INTO order_state VALUES (?,?) ON CONFLICT(id) DO NOTHING');
+  const first = db.prepare('SELECT state FROM order_state LIMIT 1');
+  const insert = db.prepare('INSERT INTO order_state VALUES (?,?) ON CONFLICT DO NOTHING');
   const update = db.prepare('UPDATE order_state SET state=? WHERE id=?');
   const get = id => {
     const row = read.get(id);
@@ -17,6 +19,10 @@ function openOrderJournal(path) {
   };
   return {
     get,
+    first() {
+      const row = first.get();
+      return row ? JSON.parse(row.state) : null;
+    },
     create(intent) {
       const order = startOrder(intent);
       if (!insert.run(intent.id, JSON.stringify(order)).changes) throw new Error('DUPLICATE_ORDER_INTENT');

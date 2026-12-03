@@ -1,0 +1,11 @@
+# FYERS one-order pilot
+
+Deploy only to the isolated FYERS live app. Paper workers and TradingView alerts are not involved. The pilot is locked unless explicitly opted into on that app, a valid private ticket is configured, startup rehearsal passes, and the test window is open.
+
+The private `LIVE_FYERS_PILOT_TICKET` JSON takes `startsAt` and `endsAt` as UTC timestamps ending in `Z` and a `ticket` with `id`, exact NIFTY options `contract`, and integer `limitPaise`, `stopOffsetPaise`, `targetOffsetPaise`, and `maxPremiumPaise`. The test window must be at most 15 minutes, on a weekday from 09:20 to before 14:45 IST. The symbol's lot and tick size come from the FYERS instrument master; the account must be flat with no working orders. Preview fetches the symbol master once, produces no order, and expires within a minute. The premium cap excludes charges and is not an estimate of achievable loss.
+
+Before opting in with `LIVE_FYERS_ONE_ORDER_PILOT=1`, independently confirm broker trading access from the live app's whitelisted outbound IP, and confirm the FYERS linked stop/target behavior for the exact intraday options product. Have FYERS Web signed in for independent order and position monitoring, and agree the test window, contract, limits, and exit plan with the operator. Only the operator may confirm the real-money order. Do not use the trading alert to submit it.
+
+The pilot attempt file is `fyers-one-order-pilot.sqlite` in the live app's private persistent storage. It accepts one intent total, even across restarts and different ticket IDs. Keep it if the result is unknown. A timeout, failed response, or crash is not permission to retry. Use the order ID or tag to find the attempt directly in FYERS.
+
+An acknowledgement does not verify execution or protection. Before any isolated outage drill, confirm the fill and exact broker-side coverage through FYERS independently. A linked exit's behavior on a partial or late fill must be observed, not inferred from the requested offsets. The existing standalone stop checker does not establish linked stop/target behavior. Keep the broker session available to manage the position. Do not stop PM2 for the server or any paper app; no automated outage drill or exit is part of this pilot.
