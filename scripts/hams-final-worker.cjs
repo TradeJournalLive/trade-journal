@@ -6,7 +6,8 @@ const { createClient } = require('@supabase/supabase-js');
 const { parse } = require('csv-parse/sync');
 const { fyersDataSocket } = require('fyers-api-v3');
 const { readDepth } = require('./nifty-depth.cjs');
-const { HamsJournal, selectSnapshot, flushHamsRecords, reconcileHamsPublish, digest, matchesHamsLedgerRecord } = require('./hams-journal.cjs');
+const { HamsJournal, selectSnapshot, flushHamsRecords, reconcileHamsPublish, digest, matchesHamsLedgerRecord,
+  HAMS_OWNERSHIP_DEADLINE_MS, shouldProbeHamsOwnership, confirmedPendingHamsLease } = require('./hams-journal.cjs');
 const { hamsPublicView } = require('./hams-public-view.cjs');
 const { createWorkerDiagnostics } = require('./worker-diagnostics.cjs');
 const { incidentReport, observedRequest, flushIncidentReports } = require('./paper-incident-report.cjs');
@@ -41,6 +42,7 @@ let lease, ack = 0, status = 'STARTING', feedAt = null, mark = null, stopped = f
 let journal, initialized = false, claimed = false, incidents = [], lastControl = null, flushing = false, revision = 0;
 let diagnosticsTimer, lastPollStartedAt=null, lastPollFinishedAt=null, lastRefreshStartedAt=null,lastRefreshFinishedAt=null;
 let refreshing=false,publishRetryAt=0,publishFailures=0;
+let pendingLeaseWrite;
 const persistedIncidents=new Set();
 const diagnostics=createWorkerDiagnostics({
   storagePath:directory,
@@ -91,7 +93,7 @@ function save() {
   const committed = diagnostics.sync('journal.save',()=>journal.save({ owner, state, decisions, incidents, lastControl, pending, pollAfter }));
   revision = committed.revision;
 }
-function owned() { return !stopped && Date.now()-ack < 10000; }
+function owned() { return !stopped && Date.now()-ack < HAMS_OWNERSHIP_DEADLINE_MS; }
 function reviewRequired() { return incidents.some(i => !i.acknowledgedAt); }
 function executionAllowed() { return owned() && !reviewRequired(); }
 function guardOwnershipPause(){
@@ -147,6 +149,27 @@ async function api(endpoint) {
 function row(id, at, raw, strategy = STRATEGY) {
   return { secret_hash: owner, strategy_id: strategy, signal_id: id, symbol: 'NIFTY', action: 'EXIT', received_at: at, signal_timestamp: at, status: 'VALIDATED', accepted: false, execution_mode: 'PAPER', stage: 'SIGNAL_RECEIVED', signal: {id,strategyId:strategy,symbol:'NSE:NIFTY',action:'EXIT',timestamp:at,metadata:{internal:true}}, decision: {}, raw_payload: raw };
 }
+function readOwnershipRow(){
+  return db.from(TABLE).select('received_at,worker_id:raw_payload->>workerId').eq('secret_hash',owner).eq('strategy_id',STRATEGY).eq('signal_id','state').maybeSingle();
+}
+function acceptLease(value){
+  const time=Date.parse(value);
+  if(time>=ack){lease=value;ack=time;}
+}
+function probePendingOwnership(){
+  const attempt=pendingLeaseWrite;
+  if(stopped||!state.position||reviewRequired()||!shouldProbeHamsOwnership(attempt,ack,Date.now()))return;
+  attempt.probed=true;
+  void diagnostics.run('ownership.readback',async()=>{
+    const result=await readOwnershipRow();
+    if(stopped||pendingLeaseWrite!==attempt)return;
+    if(result.error)throw storageError('HAMS_OWNERSHIP_READBACK_UNAVAILABLE',result.error);
+    const value=confirmedPendingHamsLease(result,workerId,attempt.at,ack,Date.now());
+    if(!value)return;
+    acceptLease(value);
+    diagnostics.write('OWNERSHIP_CONFIRMED_BY_READBACK',{snapshotAt:attempt.at});
+  }).catch(()=>{/* Normal publish reconciliation and the original ownership deadline still apply. */});
+}
 async function publish() {
   if (publishing || stopped) return;
   publishing = true;
@@ -160,16 +183,17 @@ async function publish() {
       dashboard.position.ltp=activeLtp.value;
       dashboard.position.ltpAt=new Date(activeLtp.at).toISOString();
     }
+    pendingLeaseWrite={at,probed:false};
     let r;try{r=await db.from(TABLE).update(row('state',at,{...snapshot,publicView:hamsPublicView(snapshot),dashboard})).eq('secret_hash',owner).eq('strategy_id',STRATEGY).eq('signal_id','state').eq('received_at',lease).eq('raw_payload->>workerId',workerId).select('id');}
     catch(error){r={error};}
-    const confirmed=await reconcileHamsPublish(r,()=>db.from(TABLE).select('received_at,worker_id:raw_payload->>workerId').eq('secret_hash',owner).eq('strategy_id',STRATEGY).eq('signal_id','state').maybeSingle(),workerId,at);
-    lease=confirmed.lease;ack=Date.parse(confirmed.lease);
+    const confirmed=await reconcileHamsPublish(r,readOwnershipRow,workerId,at);
+    acceptLease(confirmed.lease);
     if(!confirmed.committed){retryPublish(storageError('HAMS_WRITE_UNCONFIRMED',r.error));save();return;}
     publishFailures=0;publishRetryAt=0;if(status==='STORAGE_RETRY'&&socket?.isConnected())status='READY';save();
   } catch(error){
     if(error.code==='HAMS_STORAGE_RETRY'){retryPublish(error);return;}
     throw error;
-  } finally { publishing = false; }
+  } finally { pendingLeaseWrite=undefined;publishing = false; }
 }
 async function refreshConnection(){
   lastRefreshStartedAt=now();const finish=diagnostics.begin('credentials.refresh');let refreshError;
@@ -460,6 +484,7 @@ async function main() {
     if(Date.now()-ack>2000&&Date.now()>=publishRetryAt&&!publishing) void diagnostics.run('snapshot.publish',publish).catch(error=>stopWorker('snapshot.publish',error,'LEASE_OR_STORAGE_LOST'));
     if(!flushing)void diagnostics.run('ledger.flush',flushLedger).catch(()=>{status='HAMS_LEDGER_SYNC_RETRY';});
     if(!busy) void poll().catch(()=>{status='SIGNAL_STORAGE_UNAVAILABLE';});
+    probePendingOwnership();
     guardOwnershipPause();
     if(!state.rulesV2||state.position||state.rulesV2.setup?.triggered)tryEntry();
     if(pending && Date.now()-Date.parse(pending.signal.closedAt)>=180000) { decide(pending.signal,'MISSED_SIGNAL_CLOSE');pending=null;save(); }

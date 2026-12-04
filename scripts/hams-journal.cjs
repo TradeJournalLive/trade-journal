@@ -3,6 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { DatabaseSync } = require('node:sqlite');
+const HAMS_OWNERSHIP_DEADLINE_MS = 10000;
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const tradeKey = t => `${t.signalId}:${t.openedAt}`;
 function matchesHamsLedgerRecord(stored,expected){
@@ -128,4 +129,18 @@ async function reconcileHamsPublish(result,readBack,workerId,at){
   if(!Number.isFinite(observed)||observed>Date.parse(at))throw retry(new Error('Invalid snapshot timestamp'));
   return {committed:observed===Date.parse(at),lease:check.data.received_at};
 }
-module.exports={HamsJournal,selectSnapshot,checkTransition,validate,flushHamsRecords,confirmHamsPublish,reconcileHamsPublish,digest,tradeKey,matchesHamsLedgerRecord};
+
+function shouldProbeHamsOwnership(attempt, ack, now){
+  const age=now-ack, pendingAge=now-Date.parse(attempt?.at);
+  return !attempt?.probed && age>=HAMS_OWNERSHIP_DEADLINE_MS-3000 && age<HAMS_OWNERSHIP_DEADLINE_MS && pendingAge>=1000;
+}
+
+function confirmedPendingHamsLease(result, workerId, attemptedAt, ack, now){
+  const stamp=Date.parse(result?.data?.received_at);
+  if(result?.error || result?.data?.worker_id!==workerId || now-ack>=HAMS_OWNERSHIP_DEADLINE_MS ||
+      !Number.isFinite(stamp) || stamp!==Date.parse(attemptedAt) || stamp<=ack || stamp>now) return null;
+  return result.data.received_at;
+}
+
+module.exports={HamsJournal,selectSnapshot,checkTransition,validate,flushHamsRecords,confirmHamsPublish,reconcileHamsPublish,digest,tradeKey,matchesHamsLedgerRecord,
+  HAMS_OWNERSHIP_DEADLINE_MS,shouldProbeHamsOwnership,confirmedPendingHamsLease};

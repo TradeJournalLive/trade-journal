@@ -1,4 +1,4 @@
-const {createHash}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const hash=value=>createHash('sha256').update(String(value)).digest('hex');
 function errorCode(error){return error?.code||error?.cause?.code||error?.name||'UNKNOWN';}
 function incidentReport(strategy,incident){
@@ -14,7 +14,7 @@ function incidentReport(strategy,incident){
     missingEvidence:d?[]:['This older incident has no attached request snapshot. Its exact provider cause cannot be recovered from this record alone.']};
 }
 async function observedRequest(diagnostics,service,operation,url,init={},request=fetch){
-  const target=new URL(url?.url||url),requestMeta={service,method:init.method||url?.method||'GET',origin:target.origin,path:target.pathname};
+  const target=new URL(url?.url||url),requestMeta={service,method:init.method||url?.method||'GET',origin:target.origin,path:target.pathname,localRequestId:randomUUID()};
   return diagnostics.run(operation,async()=>{
     const response=await request(url,init);
     const requestId=response.headers?.get?.('sb-request-id')||response.headers?.get?.('x-request-id')||response.headers?.get?.('cf-ray')||null;
