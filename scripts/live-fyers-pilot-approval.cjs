@@ -30,6 +30,7 @@ function parseConfig(raw) {
   if (!ticket || typeof ticket.contract !== 'string' || !/^NSE:NIFTY[0-9][A-Z0-9]{1,29}(CE|PE)$/.test(ticket.contract)) {
     throw Error('INVALID_PILOT_CONTRACT');
   }
+  if (ticket.protectionBasis !== 'LIMIT_OFFSETS') throw Error('PILOT_PROTECTION_BASIS_UNVERIFIED');
   return { start, end, ticket };
 }
 
@@ -46,6 +47,28 @@ function normalizeInstrument(master, contract, end) {
     throw Error('PILOT_CONTRACT_NOT_VERIFIED');
   }
   return { symbol: contract, lotSize: item.minLotSize, tickSizePaise: Math.round(tick) };
+}
+
+async function getJson(fetcher, url, authorization, readLimit) {
+  const headers = { Accept: 'application/json' };
+  if (authorization) headers.Authorization = authorization;
+  const response = await fetcher(url, { method: 'GET', redirect: 'error', cache: 'no-store',
+    signal: AbortSignal.timeout(4500), headers });
+  if (!response.ok) throw Error('PILOT_BROKER_READ_FAILED');
+  if (!readLimit) return response.json();
+  const parts = [];
+  let size = 0;
+  for await (const part of response.body) {
+    size += part.length;
+    if (size > readLimit) throw Error('PILOT_SYMBOL_MASTER_TOO_LARGE');
+    parts.push(part);
+  }
+  return JSON.parse(Buffer.concat(parts).toString('utf8'));
+}
+
+async function readPilotInstrument(fetcher, contract, cutoff) {
+  const master = await getJson(fetcher, 'https://public.fyers.in/sym_details/NSE_FO_sym_master.json', null, 96 * 1024 * 1024);
+  return normalizeInstrument(master, contract, cutoff);
 }
 
 async function createPilotApproval({ raw, dir, appId, fetcher, readToken, readAccount, clock = Date.now }) {
@@ -71,28 +94,11 @@ async function createPilotApproval({ raw, dir, appId, fetcher, readToken, readAc
     catch { throw Error('PILOT_FYERS_SESSION_UNAVAILABLE'); }
   }
 
-  async function getJson(url, authorization, readLimit) {
-    const headers = { Accept: 'application/json' };
-    if (authorization) headers.Authorization = authorization;
-    const response = await fetcher(url, { method: 'GET', redirect: 'error', cache: 'no-store',
-      signal: AbortSignal.timeout(4500), headers });
-    if (!response.ok) throw Error('PILOT_BROKER_READ_FAILED');
-    if (!readLimit) return response.json();
-    const parts = [];
-    let size = 0;
-    for await (const part of response.body) {
-      size += part.length;
-      if (size > readLimit) throw Error('PILOT_SYMBOL_MASTER_TOO_LARGE');
-      parts.push(part);
-    }
-    return JSON.parse(Buffer.concat(parts).toString('utf8'));
-  }
-
   async function preflight(token) {
     const at = clock();
     assertWindow(at);
     const [account, market] = await Promise.all([readAccount(token),
-      getJson('https://api-t1.fyers.in/data/marketStatus', appId + ':' + token)]);
+      getJson(fetcher, 'https://api-t1.fyers.in/data/marketStatus', appId + ':' + token)]);
     const normal = market?.marketStatus?.filter?.(row => row?.exchange === 10 && row.segment === 11 && row.market_type === 'NORMAL');
     if (market?.s !== 'ok' || market.code !== 200 || normal?.length !== 1 || normal[0].status !== 'OPEN') {
       throw Error('PILOT_MARKET_NOT_OPEN');
@@ -118,8 +124,7 @@ async function createPilotApproval({ raw, dir, appId, fetcher, readToken, readAc
         pending = undefined;
         const token = await loadToken();
         await preflight(token);
-        instrumentPromise ??= getJson('https://public.fyers.in/sym_details/NSE_FO_sym_master.json', null, 96 * 1024 * 1024)
-          .then(master => normalizeInstrument(master, config.ticket.contract, config.end));
+        instrumentPromise ??= readPilotInstrument(fetcher, config.ticket.contract, config.end);
         const instrument = await instrumentPromise;
         const { payload } = preparePilotOrder(config.ticket, instrument);
         const now = clock();
@@ -158,11 +163,11 @@ function previewHtml({ nonce, payload, expiresAt, maxPremiumPaise }) {
     `<dt>Premium cap</dt><dd>${money(maxPremiumPaise / 100)} before charges</dd>` +
     `<dt>Requested stop / target offsets</dt><dd>${money(payload.stopLoss)} / ${money(payload.takeProfit)}</dd>` +
     `<dt>Approval expires</dt><dd>${fmtTime.format(expiresAt)} IST</dd></dl>` +
-    '<p>This submits a real-money order. The stop and target are not confirmed until FYERS shows them.</p>' +
+    '<p>This submits a real-money order using FYERS limit-order offsets, not verified actual-fill protection.</p>' +
     '<form action="/live/pilot/submit" method="post">' +
     `<input type="hidden" name="nonce" value="${nonce}">` +
     `<label>Type ${approvalText} <input name="confirmation" required autocomplete="off"></label> ` +
     '<button>Submit one live order</button></form><a href="/live">Back to FYERS live</a></main>';
 }
 
-module.exports = { createPilotApproval, previewHtml };
+module.exports = { createPilotApproval, previewHtml, readPilotInstrument };

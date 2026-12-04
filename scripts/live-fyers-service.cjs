@@ -6,8 +6,9 @@ const { join, isAbsolute } = require('node:path');
 const { homedir } = require('node:os');
 const { createLiveFyersAuth } = require('./live-fyers-auth.cjs');
 const { verifyPilotProtection } = require('./live-fyers-pilot-check.cjs');
+const { identifyPilotEntry, observePilotExits } = require('./live-fyers-pilot-linked-exits.cjs');
 const { runOrderRehearsal } = require('./live-fyers-rehearsal-check.cjs');
-const { createPilotApproval, previewHtml } = require('./live-fyers-pilot-approval.cjs');
+const { createPilotApproval, previewHtml, readPilotInstrument } = require('./live-fyers-pilot-approval.cjs');
 
 async function storeToken(directory, key, token) {
   const iv = randomBytes(12);
@@ -41,8 +42,9 @@ function brokerFailure(status, code) {
   return { error: 'FAILED (' + details + ')' };
 }
 
-async function checkBroker(token, appId, fetcher) {
-  const checks = await Promise.all(['orders', 'positions'].map(async (name) => {
+async function checkBroker(token, appId, fetcher, includeTrades = false) {
+  const reads = includeTrades ? ['orders', 'positions', 'tradebook'] : ['orders', 'positions'];
+  const checks = await Promise.all(reads.map(async (name) => {
     try {
       const response = await fetcher('https://api-t1.fyers.in/api/v3/' + name, {
         method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000),
@@ -57,6 +59,8 @@ async function checkBroker(token, appId, fetcher) {
           return [name, { error: 'UNVERIFIED (unexpected FYERS order status or payload)' }];
         return [name, { rows, active: rows.filter(row => row.status === 4 || row.status === 6).length }];
       }
+      if (name === 'tradebook') return [name, Array.isArray(body.tradeBook) ? { rows: body.tradeBook } :
+        { error: 'UNVERIFIED (unexpected FYERS trade book payload)' }];
       const rows = body.netPositions;
       if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.netQty)))
         return [name, { error: 'UNVERIFIED (unexpected FYERS position payload)' }];
@@ -112,6 +116,8 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
   });
   const origin = new URL(env.LIVE_FYERS_REDIRECT_URL).origin;
   let brokerCheck;
+  let brokerFillCheck;
+  let fillInstrument;
   let orderRehearsal;
   const rehearse = () => {
     orderRehearsal ??= runOrderRehearsal(dir)
@@ -215,11 +221,12 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
           'Read the fill and protection directly in FYERS. No second pilot order is allowed.'
         ].join('\n') : 'No pilot attempt recorded.');
       }
-      if (['/live/fyers/check', '/live/fyers/pilot-check'].includes(url.pathname) && req.method === 'POST') {
+      if (['/live/fyers/check', '/live/fyers/pilot-check', '/live/fyers/pilot-exits'].includes(url.pathname) && req.method === 'POST') {
         if (req.headers.origin !== origin) return finish(403, 'Origin rejected.');
-        const pilot = url.pathname.endsWith('/pilot-check');
+        const stopCheck = url.pathname.endsWith('/pilot-check');
+        const fillCheck = url.pathname.endsWith('/pilot-exits');
         let params;
-        if (pilot) {
+        if (stopCheck || fillCheck) {
           if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] || ''))
             return finish(415, 'Form data required.');
           const chunks = [];
@@ -230,18 +237,26 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
             chunks.push(chunk);
           }
           params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-          if (params.getAll('entryId').length !== 1 || params.getAll('stopId').length !== 1)
+          if (stopCheck && (params.getAll('entryId').length !== 1 || params.getAll('stopId').length !== 1))
             return finish(400, 'One entry ID and one stop ID are required.');
+          if (fillCheck && (params.size !== 1 || !/^\d{6,32}$/.test(params.get('entryId') ?? '')))
+            return finish(400, 'One valid entry order ID is required.');
         }
         let result;
         try {
-          brokerCheck ??= readToken().then(readAccount).finally(() => { brokerCheck = undefined; });
-          result = await brokerCheck;
+          if (fillCheck) {
+            brokerFillCheck ??= readToken().then(token => checkBroker(token, env.LIVE_FYERS_APP_ID, fetcher, true))
+              .finally(() => { brokerFillCheck = undefined; });
+            result = await brokerFillCheck;
+          } else {
+            brokerCheck ??= readToken().then(readAccount).finally(() => { brokerCheck = undefined; });
+            result = await brokerCheck;
+          }
         }
         catch { return finish(409, 'Saved session unavailable. Return to /live and click Connect FYERS. No order was submitted.'); }
-        const { orders, positions } = result;
-        const verified = !orders.error && !positions.error;
-        const reconnect = orders.reconnect || positions.reconnect;
+        const { orders, positions, tradebook } = result;
+        const verified = !orders.error && !positions.error && !tradebook?.error;
+        const reconnect = orders.reconnect || positions.reconnect || tradebook?.reconnect;
         // A 502 from the app can be replaced by the edge's generic gateway page.
         const checkStatus = verified ? 200 : reconnect ? 409 : 424;
         const accountLines = [
@@ -250,7 +265,40 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
         ];
         const nextStep = reconnect ? 'Return to /live and click Connect FYERS, then run Check FYERS access again.' :
           'FYERS access not verified. Leave the pilot locked.';
-        if (pilot) {
+        if (fillCheck) {
+          const readonly = 'Read-only snapshots. No order was submitted or modified.';
+          if (!verified) return finish(checkStatus, [...accountLines, 'Trade book: ' + (tradebook.error || 'OK'),
+            'Linked exits: UNVERIFIED', nextStep, readonly].join('\n'));
+          const entryId = params.get('entryId');
+          const entry = identifyPilotEntry(orders.rows, entryId);
+          if (!entry) return finish(409, 'ENTRY_NOT_MATCHED\n' + readonly);
+          const now = clock();
+          if (fillInstrument?.symbol !== entry.symbol || fillInstrument.expiresAt <= now) {
+            const lookup = { symbol: entry.symbol, expiresAt: now + 5 * 60000 };
+            lookup.promise = readPilotInstrument(fetcher, entry.symbol, now).catch(() => {
+              if (fillInstrument === lookup) fillInstrument = undefined;
+              return undefined;
+            });
+            fillInstrument = lookup;
+          }
+          const instrument = await fillInstrument.promise;
+          if (!instrument) return finish(424, 'Instrument verification unavailable. Linked exits unverified.\n' + readonly);
+          const observed = observePilotExits({ orders: orders.rows, positions: positions.rows,
+            tradeBook: tradebook.rows, entryId, instrument });
+          const matched = observed.status === 'MATCHING_LINKED_EXITS_OBSERVED';
+          const money = paise => (paise / 100).toFixed(2);
+          return finish(matched ? 200 : 409, [
+            'Linked exits: ' + (matched ? 'Matching stop and target observed' : 'UNVERIFIED'),
+            'Result: ' + observed.status,
+            ...(observed.stopTriggerPaise === undefined ? [] : [
+              'Filled quantity: ' + observed.quantity + ' at INR ' + money(observed.averageFillPaise),
+              'Expected stop trigger: INR ' + money(observed.stopTriggerPaise),
+              'Expected target: INR ' + money(observed.targetPaise)
+            ]),
+            readonly + ' This does not prove later execution or that one exit will cancel the other.'
+          ].join('\n'));
+        }
+        if (stopCheck) {
           if (!verified) return finish(checkStatus, [...accountLines, 'Stop protection: UNVERIFIED', nextStep,
             'Read-only check. No order was submitted.'].join('\n'));
           const verdict = verifyPilotProtection(orders.rows, positions.rows, params.get('entryId'), params.get('stopId'));
@@ -290,6 +338,8 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
           '<form action="/live/fyers/check" method="post"><button>Check FYERS access</button></form>' +
           '<h2>Order rehearsal</h2><form action="/live/rehearsal/check" method="post"><button>Run simulated order check</button></form>' +
           '<h2>One-order pilot</h2>' + pilotControls +
+          '<h2>Fill and linked exits</h2><form action="/live/fyers/pilot-exits" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> ' +
+          '<button>Check fill, stop and target</button></form>' +
           '<h2>Pilot stop check</h2><form action="/live/fyers/pilot-check" method="post"><label>Entry order ID <input name="entryId" inputmode="numeric" required></label> ' +
           '<label>Stop order ID <input name="stopId" inputmode="numeric" required></label> <button>Verify broker stop</button></form>');
       }
