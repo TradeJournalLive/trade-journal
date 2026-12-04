@@ -43,7 +43,10 @@ function fixture(t) {
           case '/data/marketStatus': return Response.json({ s: 'ok', code: 200, marketStatus: [
             { exchange: 10, segment: 11, market_type: 'NORMAL', status: broker.marketOpen ? 'OPEN' : 'CLOSED' }
           ] });
-          case '/api/v3/orders': return Response.json({ s: 'ok', code: 200, orderBook: broker.orders });
+          case '/api/v3/orders':
+            if (broker.ordersTimeout) throw new DOMException('synthetic timeout', 'TimeoutError');
+            if (broker.ordersError) return Response.json(broker.ordersError.body, { status: broker.ordersError.status });
+            return Response.json({ s: 'ok', code: 200, orderBook: broker.orders });
           case '/api/v3/positions': return Response.json({ s: 'ok', code: 200, netPositions: broker.positions });
           case '/sym_details/NSE_FO_sym_master.json':
             assert.equal(options.headers.Authorization, undefined);
@@ -181,4 +184,39 @@ test('the journal rejects a second pilot even when a separate process attempts a
   assert.equal(second.first(), null);
   first.create({ id: 'pilot:one', quantity: 65 });
   assert.throws(() => second.create({ id: 'pilot:two', quantity: 65 }), /DUPLICATE_ORDER_INTENT/);
+});
+
+test('expired FYERS token returns a readable reconnect instruction without exposing broker response fields', async t => {
+  const f = fixture(t);
+  const app = await f.boot({ LIVE_FYERS_ONE_ORDER_PILOT: '' });
+  await app.connect();
+  f.broker.ordersError = { status: 200, body: { s: 'error', code: -8, message: 'private broker detail' } };
+  const check = await app.request('/live/fyers/check');
+  assert.equal(check.statusCode, 409);
+  assert.match(check.body, /Orders: SESSION EXPIRED \(HTTP 200, FYERS code -8\)/);
+  assert.match(check.body, /Positions: OK \(0 open\)/);
+  assert.match(check.body, /Account observation: UNVERIFIED/);
+  assert.match(check.body, /click Connect FYERS/);
+  assert.doesNotMatch(check.body, /private broker detail|FLAT; NO WORKING ORDERS/);
+  const stop = await app.request('/live/fyers/pilot-check', 'entryId=100001&stopId=100002');
+  assert.equal(stop.statusCode, 409);
+  assert.match(stop.body, /Stop protection: UNVERIFIED/);
+  assert.equal(f.sends(), 0);
+});
+
+test('a broker timeout or upstream 502 stays visible to the operator as a failed check', async t => {
+  const f = fixture(t);
+  const app = await f.boot({ LIVE_FYERS_ONE_ORDER_PILOT: '' });
+  await app.connect();
+  f.broker.ordersTimeout = true;
+  const timeout = await app.request('/live/fyers/check');
+  assert.equal(timeout.statusCode, 424);
+  assert.match(timeout.body, /Orders: TIMEOUT/);
+  f.broker.ordersTimeout = false;
+  f.broker.ordersError = { status: 502, body: { s: 'error', code: -50 } };
+  const badGateway = await app.request('/live/fyers/check');
+  assert.equal(badGateway.statusCode, 424);
+  assert.match(badGateway.body, /Orders: FAILED \(HTTP 502, FYERS code -50\)/);
+  assert.match(badGateway.body, /No order was submitted/);
+  assert.equal(f.sends(), 0);
 });

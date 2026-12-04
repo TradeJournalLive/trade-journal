@@ -30,6 +30,17 @@ async function readSavedToken(directory, key) {
   return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
 }
 
+function brokerFailure(status, code) {
+  const details = 'HTTP ' + status + (Number.isSafeInteger(code) ? ', FYERS code ' + code : '');
+  if (code === -8) return { error: 'SESSION EXPIRED (' + details + ')', reconnect: true };
+  if ([-15, -16, -17].includes(code) || status === 401) {
+    return { error: 'SESSION REJECTED (' + details + ')', reconnect: true };
+  }
+  if (status === 403) return { error: 'PERMISSION DENIED (' + details + ')' };
+  if (status === 429 || [-360, -429].includes(code)) return { error: 'RATE LIMITED (' + details + ')' };
+  return { error: 'FAILED (' + details + ')' };
+}
+
 async function checkBroker(token, appId, fetcher) {
   const checks = await Promise.all(['orders', 'positions'].map(async (name) => {
     try {
@@ -39,7 +50,7 @@ async function checkBroker(token, appId, fetcher) {
       });
       const body = await response.json().catch(() => null);
       if (!response.ok || body?.s !== 'ok' || body.code !== 200)
-        return [name, { error: 'FAILED (HTTP ' + response.status + (Number.isSafeInteger(body?.code) ? ', FYERS code ' + body.code : '') + ')' }];
+        return [name, brokerFailure(response.status, body?.code)];
       if (name === 'orders') {
         const rows = body.orderBook;
         if (!Array.isArray(rows) || rows.some(row => ![1, 2, 4, 5, 6, 7].includes(row?.status)))
@@ -50,8 +61,10 @@ async function checkBroker(token, appId, fetcher) {
       if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.netQty)))
         return [name, { error: 'UNVERIFIED (unexpected FYERS position payload)' }];
       return [name, { rows, active: rows.filter(row => row.netQty !== 0).length }];
-    } catch {
-      return [name, { error: 'FAILED (broker request unavailable)' }];
+    } catch (error) {
+      const timedOut = error?.name === 'TimeoutError' || ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT',
+        'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(error?.cause?.code);
+      return [name, { error: timedOut ? 'TIMEOUT (FYERS did not respond in time)' : 'FAILED (FYERS request unavailable)' }];
     }
   }));
   return Object.fromEntries(checks);
@@ -130,6 +143,7 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
       const url = new URL(req.url, origin);
       if (url.pathname === '/health' && req.method === 'GET') return finish(200, [
         'FYERS live connection service. Read-only connection and diagnostic webhook ready.',
+        'FYERS access diagnostics ready.',
         'Startup order rehearsal: ' + startupRehearsal.status + ' (' + startupRehearsal.checks.length + ' checks passed; zero broker requests).',
         pilotMessage
       ].join('\n'));
@@ -224,19 +238,29 @@ async function createService(env, { fetcher = fetch, clock = Date.now } = {}) {
           brokerCheck ??= readToken().then(readAccount).finally(() => { brokerCheck = undefined; });
           result = await brokerCheck;
         }
-        catch { return finish(409, 'Saved session unavailable. Return to /live and reconnect FYERS.'); }
+        catch { return finish(409, 'Saved session unavailable. Return to /live and click Connect FYERS. No order was submitted.'); }
         const { orders, positions } = result;
         const verified = !orders.error && !positions.error;
+        const reconnect = orders.reconnect || positions.reconnect;
+        // A 502 from the app can be replaced by the edge's generic gateway page.
+        const checkStatus = verified ? 200 : reconnect ? 409 : 424;
+        const accountLines = [
+          'Orders: ' + (orders.error || 'OK (' + orders.active + ' pending or in transit)'),
+          'Positions: ' + (positions.error || 'OK (' + positions.active + ' open)')
+        ];
+        const nextStep = reconnect ? 'Return to /live and click Connect FYERS, then run Check FYERS access again.' :
+          'FYERS access not verified. Leave the pilot locked.';
         if (pilot) {
-          if (!verified) return finish(502, 'Broker readings unavailable. Order submission disabled.');
+          if (!verified) return finish(checkStatus, [...accountLines, 'Stop protection: UNVERIFIED', nextStep,
+            'Read-only check. No order was submitted.'].join('\n'));
           const verdict = verifyPilotProtection(orders.rows, positions.rows, params.get('entryId'), params.get('stopId'));
           return finish(verdict === 'MATCHING_STOP_OBSERVED' ? 200 : 409,
             verdict + '\nRead-only snapshots, not a fill or outage guarantee. Order submission disabled.');
         }
-        return finish(verified ? 200 : 502, [
-          'Orders: ' + (orders.error || 'OK (' + orders.active + ' pending or in transit)'),
-          'Positions: ' + (positions.error || 'OK (' + positions.active + ' open)'),
+        return finish(checkStatus, [
+          ...accountLines,
           'Account observation: ' + (!verified ? 'UNVERIFIED' : orders.active || positions.active ? 'ACTIVITY PRESENT' : 'FLAT; NO WORKING ORDERS'),
+          ...(!verified ? [nextStep] : []),
           'This check does not confirm stop protection or authorize entries.',
           'Read-only check. No order was submitted.'
         ].join('\n'));
