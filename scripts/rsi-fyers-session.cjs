@@ -4,7 +4,7 @@ const path=require('node:path');
 const SESSION_URL='https://trade-journal-migration.vercel.app/api/algo/rsi-kernal/session';
 const appIdPattern=/^[A-Za-z0-9]{5,76}-100$/;
 const feedSteps=new Set(['feed.start','feed.connection','feed.processing','fyers.subscription.refresh']);
-const feedCodes=new Set(['FYERS_INVALID_ACCESS_TOKEN','FYERS_CONTRACT_MASTER_UNAVAILABLE','FYERS_OPTION_CHAIN_UNAVAILABLE','FYERS_CONTRACT_SELECTION_EMPTY','FYERS_SOCKET_CLOSED','FYERS_SOCKET_ERROR','FYERS_REQUEST_TIMEOUT','FEED_PROCESSING_FAILED']);
+const feedCodes=new Set(['FYERS_INVALID_ACCESS_TOKEN','FYERS_CONTRACT_MASTER_UNAVAILABLE','FYERS_OPTION_CHAIN_UNAVAILABLE','FYERS_CONTRACT_SELECTION_EMPTY','FYERS_SOCKET_CLOSED','FYERS_SOCKET_ERROR','FYERS_REQUEST_TIMEOUT','FEED_PROCESSING_FAILED','FYERS_INDIA_VIX_SUBSCRIBE_FAILED']);
 
 function feedFailure(value, fallback='feed.connection'){
   const step=feedSteps.has(value?.step)?value.step:fallback;
@@ -70,7 +70,7 @@ if(require.main===module&&process.argv[2]==='feed'){
     if(!session||started)return;
     started=true;
     try{
-      stop=await require('./independent-paper-feed.cjs').startIndependentFeed({...session,directory,required:()=>required,
+      stop=await require('./independent-paper-feed.cjs').startIndependentFeed({...session,directory,includeIndiaVix:true,required:()=>required,
         onTick:tick=>{if(process.connected&&!sending){sending=true;process.send({tick},()=>{sending=false;});}},
         onError:failure=>{if(process.connected)process.send({failure:feedFailure(failure)},()=>{});}});
     }catch(error){if(process.connected)process.send({failure:feedFailure({error},'feed.start'),terminal:true},()=>process.exit(1));else process.exit(1);}
