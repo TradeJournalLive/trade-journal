@@ -65,7 +65,7 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
       step(strategy,state=>{
         if(state.review){state.rules.ticks=core.observeLimitIndex(state.rules.ticks,tick.at,tick.spot);return state;}
         state.feedAt=tick.at;if(q)state.activeQuoteAt=q.at;
-        state.rules=core.markLimitPaper(state.rules,tick,20000,true);
+        state.rules=core.markLimitPaper(state.rules,{...tick,useIndiaVixTarget:rsiOnly},20000,true);
         if(!position&&state.rules.position)state.activeQuoteAt=state.rules.position.contract.at;
         if(!state.rules.position)state.activeQuoteAt=null;
         return state;

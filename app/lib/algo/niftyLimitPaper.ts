@@ -153,7 +153,7 @@ export function observeLimitIndex(ticks: LimitState["ticks"], at: string, spot: 
     : [...ticks,{at,price:spot,high:spot,low:spot}];
   return next.filter(t=>time(at)-time(t.at)<=35*60000);
 }
-export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation }, breakoutGraceMs=0, allowLateEntry=false): LimitState {
+export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation; useIndiaVixTarget?: boolean }, breakoutGraceMs=0, allowLateEntry=false): LimitState {
   const s=structuredClone(previous),at=tick.at,session=istSession(at),last=s.ticks.at(-1);
   if(!positive(tick.spot)||!Number.isFinite(time(at))||(last&&time(at)<=time(last.at)))return s;
   startNiftyLossCycle(s,at);
@@ -227,9 +227,11 @@ export function markLimitPaper(previous: LimitState, tick: { at: string; spot: n
     const fill=limitFill(contract,quantity,"BUY",limit,at);
     if(fill){
       if(fill.price*quantity+20>s.balance){decision(s,setup,at,"INSUFFICIENT_VIRTUAL_CAPITAL","The full premium exceeds available virtual cash.");s.setup=null;return s;}
-      const {capPoints,observation}=indiaVixTarget(at,tick.indiaVix);
+      const vix=indiaVixTarget(at,tick.indiaVix);
+      const capPoints=tick.useIndiaVixTarget?vix.capPoints:100;
       s.position={sizing,contract,signalId:setup.id,signalClosedAt:setup.closedAt,receivedAt:setup.receivedAt,openedAt:at,entry:fill.price,stop:round(fill.price-Math.min(20,fill.price*0.25)),target:round(fill.price+Math.min(capPoints,fill.price)),quantity,lots,ruleVersion:2,orderType:"LIMIT",entryLimit:limit,...(setup.breakoutAt?{breakoutAt:setup.breakoutAt,breakoutDeadline:setup.breakoutDeadline,breakoutTimePrecision:setup.breakoutTimePrecision}:{})};
-      if(observation){s.position.indiaVix=observation;s.position.targetCapPoints=capPoints;}
+      if(vix.observation)s.position.indiaVix=vix.observation;
+      if(tick.useIndiaVixTarget)s.position.targetCapPoints=capPoints;
       if(setup.lateEntry)s.position.lateEntry=true;
       s.mark=contract.bid;decision(s,setup,at,"ENTERED",`ATM ${contract.side} limit filled: ${lots} lot(s) at ₹${fill.price.toFixed(2)}, limit ₹${limit.toFixed(2)}. ${sizeReason}${setup.lateEntry?" (Entered late)":""}${setup.breakoutDeadline?` Breakout grace deadline: ${setup.breakoutDeadline}.`:""}`);s.setup=null;
     }else if(time(at)-time(setup.attempt.at)>=limitRules.entryWaitMs){decision(s,setup,at,"ENTRY_LIMIT_UNFILLED","Full observed quantity was unavailable within the original ask + ₹4 limit during the 1.5-second attempt.");s.setup=null;}
