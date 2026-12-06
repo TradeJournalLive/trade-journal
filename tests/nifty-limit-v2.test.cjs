@@ -7,6 +7,44 @@ const tick=(s,t,spot=22500,bid=99,ask=100)=>markLimitPaper(s,{at:at(t),spot,chai
 const signal=(action='BUY',id='buy',t=1,interval=1,high=22510,low=22490)=>({id,action,receivedAt:at(t),closedAt:at(0),high,low,interval});
 function ready(interval=1,filter=true){return tick(newLimitState(at(-60),interval,filter,true),0);}
 function opened(){return tick(receiveLimitSignal(ready(),signal()),2,22511);}
+
+test('India VIX sets the new position target across all seven bands, including boundaries',()=>{
+ const {indiaVixTarget}=load('niftyVixTarget');
+ const cases=[[11,30],[11.99,30],[12,40],[13,50],[14,60],[15,70],[16,80],[17,90],[18,90],[18.01,100],[10.99,100]];
+ for(const [value,capPoints] of cases){
+  const indiaVix={value,at:at(1)};
+  assert.deepEqual(indiaVixTarget(at(2),indiaVix),{capPoints,observation:indiaVix});
+  const s=markLimitPaper(receiveLimitSignal(ready(),signal()),{at:at(2),spot:22511,chain:[quote('CE',2,139,140)],indiaVix});
+  assert.equal(s.position.target,140+capPoints);
+  assert.equal(s.position.stop,120);
+  assert.equal(s.position.targetCapPoints,capPoints);
+  assert.deepEqual(s.position.indiaVix,indiaVix);
+ }
+});
+test('the cheaper doubling target wins, and VIX after entry cannot move the target',()=>{
+ const price=40,indiaVix={value:17.4,at:at(2)};
+ const s=markLimitPaper(receiveLimitSignal(ready(),signal()),{at:at(2),spot:22511,chain:[quote('CE',2,39,price)],indiaVix});
+ assert.equal(s.position.target,80);
+ assert.equal(s.position.stop,30);
+ const updated=markLimitPaper(s,{at:at(3),spot:22511,chain:[quote('CE',3,79,80)],indiaVix:{value:11.2,at:at(3)}});
+ assert.equal(updated.position.target,80);
+ assert.deepEqual(updated.position.indiaVix,indiaVix);
+ const closed=markLimitPaper(updated,{at:at(4),spot:22511,chain:[quote('CE',4,80,81)]});
+ assert.equal(closed.position,null);
+ assert.equal(closed.trades[0].reason,'PREMIUM_TARGET');
+ assert.equal(closed.trades[0].targetCapPoints,90);
+ assert.deepEqual(closed.trades[0].indiaVix,indiaVix);
+});
+test('missing, stale, invalid or future VIX keeps the original target',()=>{
+ const {indiaVixTarget}=load('niftyVixTarget');
+ const missing=[undefined,{value:14.5,at:at(-60)},{value:14.5,at:at(3)},{value:NaN,at:at(1)},{value:14.5,at:'invalid'}];
+ for(const indiaVix of missing){
+  const s=markLimitPaper(receiveLimitSignal(ready(),signal()),{at:at(2),spot:22511,chain:[quote('CE',2,139,140)],indiaVix});
+  assert.equal(s.position.target,240);
+  assert.equal(s.position.indiaVix,undefined);
+ }
+ assert.equal(indiaVixTarget(at(2),{value:14.5,at:at(-58)}).capPoints,60);
+});
 test('index observation alone is immutable, compacted, bounded and ignores invalid or out-of-order prices',()=>{
  const before=[{at:at(0),price:22500,high:22500,low:22500}];
  const next=observeLimitIndex(before,at(.5),22510);assert.equal(before[0].price,22500);assert.equal(next.length,1);assert.equal(next[0].high,22510);assert.equal(next[0].low,22500);
