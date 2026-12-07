@@ -100,15 +100,16 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
   }
   function recoverRsi(command,latestTick){
     if(!rsiOnly)throw issue('RSI_RECOVERY_NOT_AVAILABLE');
-    const result=step('current',state=>{
+    const result=store.advance('current',writer,state=>{
       const previous=state.lastRecovery;
       if(previous&&previous.incidentId===command?.incidentId){
         const data=command.action==='RESUME'?command.windows:command.bars;
         if(previous.action!==command.action||previous.source!==command.source||previous.contract!==command.contract||previous.openedAt!==command.openedAt||previous.evidenceHash!==hash({contract:command.contract,data}))throw issue('RSI_RECOVERY_RETRY_CONFLICT');
-        return state;
+        return {state,records:[]};
       }
-      if(store.hasPendingSignals('current'))throw issue('RSI_RECOVERY_UNPROCESSED_SIGNALS');
-      return recoverRsiPosition({state,command,latestTick,now:clock(),core,cycle});
+      const before=structuredClone(state),now=clock();
+      const next=recoverRsiPosition({state,command,latestTick,now,core,cycle,queued:store.pendingRecoverySignals('current')});
+      return {...next,records:changedRecords(before,next.state,'current',stamp(now))};
     });
     return result.state.lastRecovery;
   }

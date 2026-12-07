@@ -12,6 +12,11 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
     if(!direct&&!equal(req.headers.authorization,'Bearer '+adminToken))return send(401,{error:'Unauthorized'});
     if(req.method==='GET'&&req.url==='/incidents')return send(200,{incidents:engine.store.incidents()});
     if(req.method==='GET'&&rsiOnly&&req.url==='/state/rsi-kernal')return send(200,engine.read('current'));
+    if(req.method==='GET'&&rsiOnly&&req.url==='/recovery/rsi-kernal'){
+      const {state}=engine.read('current');
+      const queued=engine.store.pendingRecoverySignals('current').map(({signal:{id,action,closedAt,receivedAt}})=>({id,action,closedAt,receivedAt}));
+      return send(200,{mode:'SHADOW',review:state.review,lastRecovery:state.lastRecovery??null,queued});
+    }
     if(req.method==='GET'&&!rsiOnly&&['/state/current','/state/hams'].includes(req.url))return send(200,engine.read(req.url.split('/').at(-1)));
     const recovery=rsiOnly&&req.method==='POST'&&req.url==='/recovery/rsi-kernal';
     if(req.method!=='POST'||(!direct&&!recovery&&!['/control','/tick'].includes(req.url)))return send(404,{error:'Not found'});

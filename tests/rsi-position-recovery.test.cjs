@@ -116,6 +116,24 @@ test('time exit is a single labelled ledger estimate, uses the cutoff opening pr
   assert.equal(f.state().rules.trades.length,1);
 });
 
+test('same-session alerts at and after cutoff are expired atomically, never backfilled as entries',t=>{
+  const f=fixture(t);
+  f.tick(120);f.signal(120,'SELL');
+  f.tick(300);f.signal(300,'SELL');
+  assert.equal(f.engine.health().pendingSignals,2);
+  const inconsistent=structuredClone(f.settle);
+  inconsistent.bars[0][3]=79;
+  assert.throws(()=>f.engine.recoverRsi(inconsistent),/RSI_RECOVERY_EARLIER_EXIT_POSSIBLE/);
+  assert.equal(f.engine.health().pendingSignals,2);
+  const result=f.engine.recoverRsi(f.settle);
+  assert.deepEqual(result.expiredSignals.map(s=>s.closedAt),[at(120),at(300)]);
+  assert.equal(f.engine.health().pendingSignals,0);
+  assert.ok(f.engine.store.recentSignals().filter(s=>s.action==='SELL').every(s=>s.processed));
+  assert.equal(f.state().rules.decisions.filter(s=>s.status==='SETUP_EXPIRED').length,2);
+  assert.equal(f.state().rules.trades.length,1);
+  assert.deepEqual(f.engine.recoverRsi(f.settle),result);
+});
+
 function request(server,body,authorization){
   return new Promise(resolve=>{
     const req=Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]),{url:'/recovery/rsi-kernal',method:'POST',headers:{authorization}});

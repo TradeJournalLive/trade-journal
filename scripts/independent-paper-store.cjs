@@ -49,6 +49,9 @@ class IndependentPaperStore {
     for(const record of next.records||[]){this.record({...record,owner:this.owner,strategy,mode:this.mode});if(record.kind==='INCIDENT'&&record.value?.id){const value={...record.value,strategy};if(Buffer.byteLength(JSON.stringify(value))>65536)throw issue('INVALID_INCIDENT_SIZE');this.db.prepare('INSERT OR IGNORE INTO incidents VALUES(?,?)').run(value.id,JSON.stringify(value));}}
     this.db.prepare('UPDATE states SET revision=revision+1,body=? WHERE strategy=?').run(JSON.stringify(next.state),strategy);
     if(row)this.db.prepare('UPDATE inbox SET processed=1 WHERE seq=?').run(row.seq);
+    for(const seq of next.expiredSignalSequences||[]){
+      if(this.db.prepare('UPDATE inbox SET processed=1 WHERE strategy=? AND seq=? AND processed=0').run(strategy,seq).changes!==1)throw issue('RSI_RECOVERY_SIGNAL_CONFLICT');
+    }
     return {revision:current.revision+1,state:next.state};
   });}
   incident(value){if(!value?.id||Buffer.byteLength(JSON.stringify(value))>65536)throw issue('INVALID_INCIDENT_SIZE');return this.tx(()=>{const previous=this.db.prepare('SELECT body FROM incidents WHERE id=?').get(value.id);if(previous){if(!isDeepStrictEqual(JSON.parse(previous.body),value))throw issue('INCIDENT_CONFLICT');return;}this.db.prepare('INSERT INTO incidents VALUES(?,?)').run(value.id,JSON.stringify(value));this.record({id:'incident:'+value.id,kind:'INCIDENT',owner:this.owner,strategy:value.strategy,mode:this.mode,value});});}
@@ -56,7 +59,7 @@ class IndependentPaperStore {
   probe(id){if(typeof id!=='string'||!/^shadow-check-[a-zA-Z0-9-]{1,100}$/.test(id))throw issue('INVALID_DELIVERY_CHECK');return this.tx(()=>{const exists=this.db.prepare('SELECT id FROM delivery_checks WHERE id=?').get(id);if(!exists&&this.probeHealth().count>=100)throw issue('DELIVERY_CHECK_LIMIT_REACHED');const result=this.db.prepare('INSERT OR IGNORE INTO delivery_checks VALUES(?,?)').run(id,new Date(this.clock()).toISOString());return {stored:true,duplicate:result.changes===0};});}
   probeHealth(){const row=this.db.prepare('SELECT COUNT(*) count,MAX(received_at) lastReceivedAt FROM delivery_checks').get();return {count:row.count,lastReceivedAt:row.lastReceivedAt||null};}
   recentSignals(limit=12){return this.db.prepare('SELECT strategy,body,processed FROM inbox ORDER BY seq DESC LIMIT ?').all(Math.min(50,Math.max(1,limit))).map(row=>({...JSON.parse(row.body),strategy:row.strategy,processed:Boolean(row.processed)}));}
-  hasPendingSignals(strategy){this.validStrategy(strategy);return Boolean(this.db.prepare('SELECT 1 FROM inbox WHERE strategy=? AND processed=0 LIMIT 1').get(strategy));}
+  pendingRecoverySignals(strategy){this.validStrategy(strategy);return this.db.prepare('SELECT seq,body FROM inbox WHERE strategy=? AND processed=0 ORDER BY seq LIMIT 51').all(strategy).map(row=>({seq:row.seq,signal:JSON.parse(row.body)}));}
   pending(limit=25){return this.db.prepare('SELECT id,body FROM outbox WHERE sent=0 ORDER BY seq LIMIT ?').all(limit).map(r=>JSON.parse(r.body));}
   async flush(transport){if(this.flushing)return 0;this.flushing=true;try{const rows=this.pending();if(!rows.length)return 0;const ack=await transport(rows);if(!Array.isArray(ack)||!rows.every(r=>ack.includes(r.id)))throw issue('REPORTING_ACK_MISSING');this.tx(()=>{for(const row of rows)this.db.prepare('UPDATE outbox SET sent=1 WHERE id=?').run(row.id);});return rows.length;}finally{this.flushing=false;}}
   health(){return {mode:this.mode,realOrdersEnabled:false,pendingSignals:this.db.prepare('SELECT COUNT(*) n FROM inbox WHERE processed=0').get().n,pendingReports:this.db.prepare('SELECT COUNT(*) n FROM outbox WHERE sent=0').get().n,deliveryChecks:this.probeHealth()};}

@@ -74,17 +74,30 @@ function settleTimeEstimate(state,p,command,now,cutoff,core,cycle){
   return {status:'CLOSED_RECONSTRUCTED_ESTIMATE',windowStart:iso(start),windowEnd,observations:bars.length,exit,closedAt,pnl,charges:costs.total};
 }
 
-function recoverRsiPosition({state,command,latestTick,now,core,cycle}){
+function afterCutoff(queued,action,cutoff,now){
+  if(!queued.length)return [];
+  const nextSessionDay=(Math.floor((cutoff+offset)/86400000)+1)*86400000-offset;
+  if(action!=='TIME_EXIT_ESTIMATE'||queued.length>50||queued.some(({signal})=>{
+    const closed=Date.parse(signal?.closedAt),received=Date.parse(signal?.receivedAt);
+    return !signal?.id||!(closed>=cutoff&&closed<nextSessionDay&&received>=closed&&received<=now);
+  }))throw issue('RSI_RECOVERY_UNPROCESSED_SIGNALS');
+  return queued;
+}
+
+function recoverRsiPosition({state,command,latestTick,now,core,cycle,queued}){
   const p=requireRecovery(state,command),cutoff=timeCutoff(p.openedAt,core.limitRules.end);
   const {action,source}=command;
+  const expired=afterCutoff(queued,action,cutoff,now);
   let result;
   if(action==='RESUME')result=verifyBidResume(state,p,command,latestTick,now,cutoff);
   else if(action==='TIME_EXIT_ESTIMATE')result=settleTimeEstimate(state,p,command,now,cutoff,core,cycle);
   else throw issue('INVALID_RSI_RECOVERY_ACTION');
   const data=action==='RESUME'?command.windows:command.bars;
-  state.lastRecovery={id:hash(['rsi-recovery',state.review.id]),incidentId:state.review.id,signalId:p.signalId,contract:p.contract.id,openedAt:p.openedAt,at:iso(now),action,source,evidenceHash:hash({contract:p.contract.id,data}),...result};
+  const expiration=expired.map(({signal})=>({id:signal.id,action:signal.action,closedAt:signal.closedAt,receivedAt:signal.receivedAt}));
+  for(const signal of expiration)state.rules.decisions.push({id:signal.id,receivedAt:signal.receivedAt,decidedAt:iso(now),status:'SETUP_EXPIRED',reason:'Signal candle closed at or after the RSI session cutoff. No entry or reversal was eligible.'});
+  state.lastRecovery={id:hash(['rsi-recovery',state.review.id]),incidentId:state.review.id,signalId:p.signalId,contract:p.contract.id,openedAt:p.openedAt,at:iso(now),action,source,evidenceHash:hash({contract:p.contract.id,data}),...result,...(expiration.length?{expiredSignals:expiration}:{})};
   state.review=null;
-  return state;
+  return {state,expiredSignalSequences:expired.map(row=>row.seq)};
 }
 
 module.exports={recoverRsiPosition};
