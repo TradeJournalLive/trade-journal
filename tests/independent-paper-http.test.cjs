@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {createIndependentPaperEngine}=require('../scripts/independent-paper-engine.cjs');
-const {createIndependentPaperHttp}=require('../scripts/independent-paper-http.cjs');
+const {createIndependentPaperHttp,deliveryCredential}=require('../scripts/independent-paper-http.cjs');
 const at='2026-11-20T04:00:00.000Z',webhookSecret='fixture-webhook-secret',adminToken='fixture-private-admin-token-32-characters';
 test('direct HTTP receipts are durable, authenticated, bounded and unambiguously shadow-only',async()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'independent-http-')),file=path.join(dir,'shadow.sqlite'),engine=createIndependentPaperEngine({file,owner:'fixture-owner',clock:()=>Date.parse(at)}),server=createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthetic:false});
@@ -10,7 +10,7 @@ test('direct HTTP receipts are durable, authenticated, bounded and unambiguously
  try{
  assert.equal((await fetch(root+'/state/current')).status,401);
  assert.equal((await post('/api/v1/webhooks/tradingview',{...payload,secret:'wrong'})).status,401);
- const probe={secret:webhookSecret,strategyId:'independent_delivery_check_v1',signalId:'shadow-check-fixture-1',metadata:{diagnostic:true}};
+ const probe={secret:deliveryCredential(webhookSecret),strategyId:'independent_delivery_check_v1',signalId:'shadow-check-fixture-1',metadata:{diagnostic:true}};
  assert.equal((await post('/api/v1/webhooks/tradingview',{...probe,secret:'wrong'})).status,401);
  const checked=await post('/api/v1/webhooks/tradingview',probe);assert.equal(checked.status,202);assert.equal((await checked.json()).diagnostic,true);
  assert.equal((await (await post('/api/v1/webhooks/tradingview',probe)).json()).duplicate,true);

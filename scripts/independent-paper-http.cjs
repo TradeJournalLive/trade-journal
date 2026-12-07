@@ -13,10 +13,13 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
     if(req.method==='GET'&&req.url==='/incidents')return send(200,{incidents:engine.store.incidents()});
     if(req.method==='GET'&&rsiOnly&&req.url==='/state/rsi-kernal')return send(200,engine.read('current'));
     if(req.method==='GET'&&!rsiOnly&&['/state/current','/state/hams'].includes(req.url))return send(200,engine.read(req.url.split('/').at(-1)));
-    if(req.method!=='POST'||(!direct&&!['/control','/tick'].includes(req.url)))return send(404,{error:'Not found'});
+    const recovery=rsiOnly&&req.method==='POST'&&req.url==='/recovery/rsi-kernal';
+    if(req.method!=='POST'||(!direct&&!recovery&&!['/control','/tick'].includes(req.url)))return send(404,{error:'Not found'});
     try{
-      let size=0;const parts=[];for await(const chunk of req){size+=chunk.length;if(size>16384)return send(413,{error:'Request too large'});parts.push(chunk);}
+      const maxBytes=recovery?1024*1024:16384;
+      let size=0;const parts=[];for await(const chunk of req){size+=chunk.length;if(size>maxBytes)return send(413,{error:'Request too large'});parts.push(chunk);}
       const body=JSON.parse(Buffer.concat(parts).toString('utf8'));
+      if(recovery)return send(200,{mode:'SHADOW',realOrdersEnabled:false,recovery:engine.recoverRsi(body)});
       if(direct){
         if(!equal(body.secret,body.metadata?.diagnostic===true?deliveryCredential(webhookSecret):webhookSecret))return send(401,{error:'Unauthorized'});
         if(body.metadata?.diagnostic===true){
@@ -37,7 +40,10 @@ function createIndependentPaperHttp({engine,webhookSecret,adminToken,allowSynthe
       if(rsiOnly&&body.strategy!=='rsi-kernal'||!rsiOnly&&!['current','hams'].includes(body.strategy))return send(422,{error:'Unknown strategy'});
       if(rsiOnly)body.strategy='current';
       engine.control(body.strategy,body);return send(200,{saved:true,mode:'SHADOW'});
-    }catch(error){const code=error?.code||error?.message;return send(code==='DUPLICATE_SIGNAL_CONFLICT'?409:/INVALID|STALE|UNKNOWN/.test(code)?422:503,{error:code==='DUPLICATE_SIGNAL_CONFLICT'?'Conflicting duplicate signal':code==='LOCAL_WRITER_FENCED'?'Execution ownership unavailable':'Request could not be durably accepted. Do not assume execution.'});}
+    }catch(error){const code=error?.code||error?.message;
+      if(recovery&&error instanceof SyntaxError)return send(422,{error:'INVALID_RSI_RECOVERY_JSON'});
+      if(recovery&&/^(?:INVALID_)?RSI_RECOVERY_[A-Z_]+$/.test(code))return send(code.startsWith('INVALID_')?422:409,{error:code});
+      return send(code==='DUPLICATE_SIGNAL_CONFLICT'?409:/INVALID|STALE|UNKNOWN/.test(code)?422:503,{error:code==='DUPLICATE_SIGNAL_CONFLICT'?'Conflicting duplicate signal':code==='LOCAL_WRITER_FENCED'?'Execution ownership unavailable':'Request could not be durably accepted. Do not assume execution.'});}
   });
   server.requestTimeout=5000;server.headersTimeout=6000;
   return server;

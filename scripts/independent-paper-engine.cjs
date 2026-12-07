@@ -1,6 +1,7 @@
 const fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),crypto=require('node:crypto');
 const ts=require('typescript');
 const {IndependentPaperStore,hash,issue}=require('./independent-paper-store.cjs');
+const {recoverRsiPosition}=require('./rsi-position-recovery.cjs');
 function load(name){const file=path.resolve(__dirname,'../app/lib/algo/'+name+'.ts'),m=new Module(file,module);m.require=id=>id.startsWith('./')?load(id.slice(2)):require(id);m._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);return m.exports;}
 const core=load('niftyLimitPaper'),cycle=load('niftyLossCycle'),{niftySignalCandle}=load('niftySignal');
 const stamp=at=>new Date(at).toISOString();
@@ -12,7 +13,11 @@ function changedRecords(before,after,strategy,at){
   for(const t of after.rules.trades)if(!before.rules.trades.some(p=>key(p)===key(t)))add('EXIT',key(t),t);
   for(const d of after.rules.decisions)if(!before.rules.decisions.some(p=>JSON.stringify(p)===JSON.stringify(d)))add('DECISION',[d.id,d.status,d.decidedAt],d);
   if(after.review&&!before.review)add('INCIDENT',after.review.id,after.review);
-  if(before.review&&!after.review)add('INCIDENT_ACK',before.review.id,{incidentId:before.review.id,reason:'FLAT_SHADOW_REVIEW_ACKNOWLEDGED'});
+  if(before.review&&!after.review){
+    const recovery=after.lastRecovery?.incidentId===before.review.id?after.lastRecovery:null;
+    add('INCIDENT_ACK',before.review.id,{incidentId:before.review.id,reason:recovery?.status||'FLAT_SHADOW_REVIEW_ACKNOWLEDGED'});
+    if(recovery)add('INCIDENT',recovery.id,recovery);
+  }
   return records;
 }
 function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto.randomUUID(),initialStates={},currentStrategyId=ids.current,rsiOnly=false}){
@@ -93,7 +98,21 @@ function createIndependentPaperEngine({file,owner,clock=Date.now,workerId=crypto
       return state;
     });
   }
+  function recoverRsi(command,latestTick){
+    if(!rsiOnly)throw issue('RSI_RECOVERY_NOT_AVAILABLE');
+    const result=step('current',state=>{
+      const previous=state.lastRecovery;
+      if(previous&&previous.incidentId===command?.incidentId){
+        const data=command.action==='RESUME'?command.windows:command.bars;
+        if(previous.action!==command.action||previous.source!==command.source||previous.contract!==command.contract||previous.openedAt!==command.openedAt||previous.evidenceHash!==hash({contract:command.contract,data}))throw issue('RSI_RECOVERY_RETRY_CONFLICT');
+        return state;
+      }
+      if(store.hasPendingSignals('current'))throw issue('RSI_RECOVERY_UNPROCESSED_SIGNALS');
+      return recoverRsiPosition({state,command,latestTick,now:clock(),core,cycle});
+    });
+    return result.state.lastRecovery;
+  }
   function watchdog(){for(const s of strategies){const state=store.read(s).state;if(state.review||!state.feedAt||(!state.rules.position&&!state.rules.setup))continue;if(clock()-Date.parse(state.feedAt)>5000||(state.rules.position&&state.activeQuoteAt&&clock()-Date.parse(state.activeQuoteAt)>5000))pause(s,'MARKET_PRICE_GAP','The index or open-option price stream became stale. The unobserved price path requires review.');}}
-  return {signal,process,tick,pause,control,acknowledgeFlatReview,watchdog,renew:()=>store.renew(writer),read:s=>store.read(s),flush:t=>store.flush(t),health:()=>({...store.health(),strategies:Object.fromEntries(strategies.map(s=>{const v=store.read(s);return [rsiOnly?'RSI kernal':s,{revision:v.revision,enabled:v.state.rules.enabled,positionOpen:Boolean(v.state.rules.position),reviewRequired:Boolean(v.state.review),sessionInterrupted:v.state.sessionInterrupted}];}))}),close(){try{store.release(writer);}finally{store.close();}},store};
+  return {signal,process,tick,pause,control,acknowledgeFlatReview,recoverRsi,watchdog,renew:()=>store.renew(writer),read:s=>store.read(s),flush:t=>store.flush(t),health:()=>({...store.health(),strategies:Object.fromEntries(strategies.map(s=>{const v=store.read(s);return [rsiOnly?'RSI kernal':s,{revision:v.revision,enabled:v.state.rules.enabled,positionOpen:Boolean(v.state.rules.position),reviewRequired:Boolean(v.state.review),sessionInterrupted:v.state.sessionInterrupted}];}))}),close(){try{store.release(writer);}finally{store.close();}},store};
 }
 module.exports={createIndependentPaperEngine,changedRecords,load};

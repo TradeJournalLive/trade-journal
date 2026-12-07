@@ -32,7 +32,7 @@ function startIndependentPaperRunner(env=process.env){
   const engine=createIndependentPaperEngine({file,owner:crypto.createHash('sha256').update(webhookSecret).digest('hex'),currentStrategyId:rsiOnly?'nifty_rsi_kernal_1m_v1':env.INDEPENDENT_CURRENT_STRATEGY_ID||'nifty_paper_feed_v1',rsiOnly});
   let stopped=false,lastFailure=null,lastTickAt=null,tickCount=0,maxTickMs=0;
   let feedBootstrap=directError?'CONFIGURATION_INCOMPLETE':'NOT_CONFIGURED';
-  let optionQuotes={freshCalls:0,freshPuts:0,checkedAt:null},latestChain=[];
+  let optionQuotes={freshCalls:0,freshPuts:0,checkedAt:null},latestChain=[],latestTick;
   const onTick=tick=>{
     if(stopped)return;
     const start=performance.now();
@@ -40,6 +40,7 @@ function startIndependentPaperRunner(env=process.env){
     maxTickMs=Math.max(maxTickMs,performance.now()-start);
     lastTickAt=tick.at;tickCount++;
     if(!rsiOnly)return;
+    latestTick=tick;
     latestChain=tick.chain||[];
     const now=Date.now();
     let freshCalls=0,freshPuts=0;
@@ -71,7 +72,10 @@ function startIndependentPaperRunner(env=process.env){
     return {available:Boolean(sessionKey),rulesProfile:engine.read('current').state.rules.rangeFilter===false?'HAMS_LIMIT_1M':'LEGACY',canEnable:!reason,reason,error:controlError};
   };
   const health=()=>({...engine.health(),runnerStatus:stopped?'EXECUTION_STOPPED':'RUNNING',lastFailure,...(rsiOnly?{signalReporting,portfolioReporting,paperControl:controlStatus(),webhookCredentialSource:rotatedWebhookSecret?'RSI_TRADINGVIEW_WEBHOOK_SECRET':'LEGACY'}:{}),feed:{configured:Boolean(sessionKey||directFeed),source:sessionKey?'FYERS_DIRECT_PANEL_SESSION':directRequested?'FYERS_DIRECT':'NONE',bootstrap:feedBootstrap,...(directError?{configurationError:directError,missing:missingDirect}:{}),lastTickAt,ageMs:lastTickAt?Date.now()-Date.parse(lastTickAt):null,tickCount,maxTickMs,...(rsiOnly?{optionQuotes}: {})},resources:{rssBytes:process.memoryUsage().rss},...(env.stageHealth?{staging:env.stageHealth()}:{} )});
-  const server=createIndependentPaperHttp({engine:{...engine,health,control(strategy,change){if(stopped)throw Error('EXECUTION_STOPPED');if(rsiOnly&&change?.enabled===true){const age=Date.now()-Date.parse(lastTickAt);if(!Number.isFinite(age)||age<0||age>5000)throw Error('RSI_FRESH_QUOTES_REQUIRED');}return engine.control(strategy,change);}},webhookSecret:ingressSecret,adminToken,allowSynthetic:!rsiOnly&&env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:env.stageRoutes,rsiOnly});
+  const server=createIndependentPaperHttp({engine:{...engine,health,
+    control(strategy,change){if(stopped)throw Error('EXECUTION_STOPPED');if(rsiOnly&&change?.enabled===true){const age=Date.now()-Date.parse(lastTickAt);if(!Number.isFinite(age)||age<0||age>5000)throw Error('RSI_FRESH_QUOTES_REQUIRED');}return engine.control(strategy,change);},
+    recoverRsi(command){if(stopped)throw Error('RSI_RECOVERY_WORKER_STOPPED');return engine.recoverRsi(command,latestTick);}
+  },webhookSecret:ingressSecret,adminToken,allowSynthetic:!rsiOnly&&env.INDEPENDENT_SYNTHETIC_INPUT==='1',handleRequest:env.stageRoutes,rsiOnly});
   let feed;
   const recordFailure=value=>{const raw=String(value.code||'UNKNOWN'),code=/^[A-Z][A-Z0-9_]{0,99}$|^\d+$/.test(raw)?raw:'FEED_PROCESSING_FAILED';if(value.step==='feed.processing')stopped=true;const error=value.error||Object.assign(new Error(code),{code});lastFailure={at:new Date().toISOString(),step:value.step,code,error:diagnostics.errorInfo(error)};diagnostics.failure(value.step,error);};
   if(sessionKey){
