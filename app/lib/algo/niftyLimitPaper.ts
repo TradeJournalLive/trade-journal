@@ -5,9 +5,11 @@ export const limitRules = Object.freeze({ version: 2, capital: 1000000, start: 5
 export type LimitQuote = { id: string; expiry: string; strike: number; side: "CE" | "PE"; lotSize: number; at: string; bid: number; ask: number; bidSize: number; askSize: number; depthAt?: string; asks?: Level[]; bids?: Level[] };
 type Level = { price: number; quantity: number };
 export type LimitSignal = { id: string; action: "BUY" | "SELL"; closedAt: string; receivedAt: string; high: number; low: number; interval: number };
+type EntryBlock = { status: string; reason: string };
+export type LimitEntryPolicy = { firstMinute: number; block: (receivedAt: string, at: string) => EntryBlock | null };
 type Attempt = { contractId: string; reference: number; at: string };
 type BreakoutTiming = { lateEntry?: boolean; breakoutAt?: string; breakoutDeadline?: string; breakoutTimePrecision?: "SECOND_BUCKET" | "OBSERVED_TICK" };
-type Setup = LimitSignal & BreakoutTiming & { triggered?: boolean; attempt?: Attempt; prepared?: { contractId: string; ask: number; bid: number; at: string } };
+type Setup = LimitSignal & BreakoutTiming & { entryBlock?: EntryBlock; triggered?: boolean; attempt?: Attempt; prepared?: { contractId: string; ask: number; bid: number; at: string } };
 export type RecoverySizing = { version: 1; baseLots: number; lossToRecover: number; recoveryLots: number; selectedLots: number; estimatedTargetNet: number; estimatedStopLoss: number } | { version: 2; lossToRecover: number; selectedLots: number };
 export type { IndiaVixObservation } from "./niftyVixTarget";
 export type LimitPosition = BreakoutTiming & { indiaVix?: IndiaVixObservation; targetCapPoints?: number; sizing?: RecoverySizing; contract: LimitQuote; signalId: string; signalClosedAt: string; receivedAt: string; openedAt: string; entry: number; stop: number; target: number; quantity: number; lots: number; ruleVersion: 2; orderType: "LIMIT"; entryLimit: number };
@@ -95,12 +97,12 @@ function decision(s: LimitState, signal: LimitSignal, at: string, status: string
   const index=s.decisions.findIndex(v=>v.id===signal.id);if(index<0)s.decisions.push(d);else s.decisions[index]=d;
   s.status=status;
 }
-function eligible(s: LimitState, setup: LimitSignal, at: string) {
+function eligible(s: LimitState, setup: LimitSignal, at: string, entryPolicy?: LimitEntryPolicy) {
   const session=istSession(at);
-  return session.day===istSession(setup.closedAt).day && session.minute>=limitRules.start && session.minute<limitRules.end
+  return session.day===istSession(setup.closedAt).day && session.minute>=(entryPolicy?.firstMinute??limitRules.start) && session.minute<limitRules.end
     && time(at)>=time(setup.closedAt) && time(at)-time(setup.closedAt)<10*setup.interval*60000;
 }
-export function receiveLimitSignal(previous: LimitState, signal: LimitSignal, processedAt=signal.receivedAt, breakoutGraceMs=0, allowLateEntry=false): LimitState {
+export function receiveLimitSignal(previous: LimitState, signal: LimitSignal, processedAt=signal.receivedAt, breakoutGraceMs=0, allowLateEntry=false, entryPolicy?: LimitEntryPolicy): LimitState {
   // Webhook receipt and worker processing are different clocks. Prices captured
   // between them must be checked against processing time, not rejected as future.
   const s=structuredClone(previous),at=processedAt;
@@ -109,12 +111,14 @@ export function receiveLimitSignal(previous: LimitState, signal: LimitSignal, pr
   if(![signal.high,signal.low].every(positive)||signal.high<signal.low||!["BUY","SELL"].includes(signal.action)||signal.interval!==s.interval||!Number.isFinite(time(signal.closedAt))||!Number.isFinite(time(signal.receivedAt))||!Number.isFinite(time(at))||time(signal.closedAt)>time(signal.receivedAt)||time(at)<time(signal.receivedAt)) {
     decision(s,signal,at,"INVALID_SIGNAL","Invalid confirmed signal candle.");return s;
   }
-  if(time(signal.closedAt)<time(s.startedAt)||!eligible(s,signal,at)){decision(s,signal,at,"SETUP_EXPIRED","Signal predates this rule session or its ten-candle/session window expired.");return s;}
+  if(time(signal.closedAt)<time(s.startedAt)||!eligible(s,signal,at,entryPolicy)){decision(s,signal,at,"SETUP_EXPIRED","Signal predates this rule session or its ten-candle/session window expired.");return s;}
   if(s.rangeFilter&&signal.high-signal.low>35){decision(s,signal,at,"CANDLE_RANGE_EXCEEDED","Signal index candle exceeds 35 points.");return s;}
   if(!s.enabled){decision(s,signal,at,"DISABLED","Entries are switched off.");return s;}
+  const side=signal.action==="BUY"?"CE":"PE",entryBlock=entryPolicy?.block(signal.receivedAt,at);
+  if(entryBlock&&(!s.position||s.position.contract.side===side)){decision(s,signal,at,entryBlock.status,entryBlock.reason);return s;}
+  const setup=entryBlock?{...signal,entryBlock}:signal;
   if(s.setup)decision(s,s.setup,at,"SUPERSEDED","A newer confirmed signal replaced this setup.");
   s.setup=null;
-  const side=signal.action==="BUY"?"CE":"PE";
   if(s.position?.contract.side===side){decision(s,signal,at,"ALREADY_OPEN","The same option side is already open.");return s;}
   const history=s.ticks.filter(t=>time(t.at)>=time(signal.closedAt)&&time(t.at)<=time(at));
   const broken=(price:number)=>signal.action==="BUY"?price>signal.high:price<signal.low;
@@ -140,11 +144,11 @@ export function receiveLimitSignal(previous: LimitState, signal: LimitSignal, pr
     if(time(at)>deadline){decision(s,signal,at,"MISSED_BREAKOUT","The first observed breakout is older than the 20-second entry grace; wait for the next signal.");return s;}
     const reversed=!broken(history[firstBreak].price)||history.slice(firstBreak+1).some(t=>signal.action==="BUY"?(t.low??t.price)<=signal.high:(t.high??t.price)>=signal.low);
     if((!broken(last.price)||reversed)&&!allowLateEntry){decision(s,signal,at,"BREAKOUT_REVERSED","The observed index returned inside the signal level after the first breakout; no re-cross entry.");return s;}
-    if(!broken(last.price)&&allowLateEntry){s.setup={...signal,triggered:false};decision(s,signal,at,"WAITING_FOR_INDEX_RECROSS","Index returned inside the signal level; waiting for a fresh cross within the original ten-candle/session window.");return s;}
-    s.setup={...signal,triggered:true,...(allowLateEntry?{lateEntry:true}:{}),breakoutAt:new Date(breakoutMs).toISOString(),breakoutDeadline:new Date(deadline).toISOString(),breakoutTimePrecision:"SECOND_BUCKET"};
-    decision(s,signal,at,allowLateEntry?"LATE_ENTRY_PENDING":"BREAKOUT_GRACE_ACTIVE",allowLateEntry?"Verified earlier breakout; use the current option ask + ₹4 limit (late entry), inside the ten-candle/session window.":`Breakout verified within 20 seconds; current-premium limit entry must fill by ${s.setup.breakoutDeadline}.`);return s;
+    if(!broken(last.price)&&allowLateEntry){s.setup={...setup,triggered:false};decision(s,signal,at,"WAITING_FOR_INDEX_RECROSS","Index returned inside the signal level; waiting for a fresh cross within the original ten-candle/session window.");return s;}
+    s.setup={...setup,triggered:true,...(allowLateEntry?{lateEntry:true}:{}),breakoutAt:new Date(breakoutMs).toISOString(),breakoutDeadline:new Date(deadline).toISOString(),breakoutTimePrecision:"SECOND_BUCKET"};
+    decision(s,signal,at,entryBlock?"EXIT_ONLY_BREAKOUT":allowLateEntry?"LATE_ENTRY_PENDING":"BREAKOUT_GRACE_ACTIVE",entryBlock?"Verified opposite breakout; exit only. "+entryBlock.reason:allowLateEntry?"Verified earlier breakout; use the current option ask + ₹4 limit (late entry), inside the ten-candle/session window.":`Breakout verified within 20 seconds; current-premium limit entry must fill by ${s.setup.breakoutDeadline}.`);return s;
   }
-  s.setup=signal;decision(s,signal,at,"WAITING_FOR_INDEX_BREAK","Prepared ATM side; waiting for the confirmed signal high/low breakout within ten candles.");return s;
+  s.setup=setup;decision(s,signal,at,entryBlock?"EXIT_ONLY_WAITING_FOR_BREAKOUT":"WAITING_FOR_INDEX_BREAK",entryBlock?"An opposite breakout can close the open position only. "+entryBlock.reason:"Prepared ATM side; waiting for the confirmed signal high/low breakout within ten candles.");return s;
 }
 export function observeLimitIndex(ticks: LimitState["ticks"], at: string, spot: number): LimitState["ticks"] {
   const last=ticks.at(-1);
@@ -154,7 +158,7 @@ export function observeLimitIndex(ticks: LimitState["ticks"], at: string, spot: 
     : [...ticks,{at,price:spot,high:spot,low:spot}];
   return next.filter(t=>time(at)-time(t.at)<=35*60000);
 }
-export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation; useIndiaVixTarget?: boolean }, breakoutGraceMs=0, allowLateEntry=false): LimitState {
+export function markLimitPaper(previous: LimitState, tick: { at: string; spot: number; chain: LimitQuote[]; indiaVix?: IndiaVixObservation; useIndiaVixTarget?: boolean }, breakoutGraceMs=0, allowLateEntry=false, entryPolicy?: LimitEntryPolicy): LimitState {
   const s=structuredClone(previous),at=tick.at,session=istSession(at),last=s.ticks.at(-1);
   if(!positive(tick.spot)||!Number.isFinite(time(at))||(last&&time(at)<=time(last.at)))return s;
   startNiftyLossCycle(s,at);
@@ -167,9 +171,12 @@ export function markLimitPaper(previous: LimitState, tick: { at: string; spot: n
     setup.breakoutDeadline=new Date(time(setup.closedAt)+10*setup.interval*60000).toISOString();
   }
   if(breakoutGraceMs===20000&&setup?.triggered&&!setup.breakoutDeadline){decision(s,setup,at,"UNVERIFIABLE_BREAKOUT_HISTORY","Pending breakout has no saved grace deadline; wait for the next signal.");s.setup=null;setup=null;}
-  if(setup&&!eligible(s,setup,at)){decision(s,setup,at,"SETUP_EXPIRED","No fill inside the ten-candle/session window.");s.setup=null;setup=null;}
+  if(setup&&!eligible(s,setup,at,entryPolicy)){decision(s,setup,at,"SETUP_EXPIRED","No fill inside the ten-candle/session window.");s.setup=null;setup=null;}
   if(setup?.breakoutDeadline&&time(at)>time(setup.breakoutDeadline)){decision(s,setup,at,"BREAKOUT_GRACE_EXPIRED","No complete limit entry inside the 20-second breakout grace.");s.setup=null;setup=null;}
-  if(setup&&!setup.triggered){
+  const entryBlock=setup&&(setup.entryBlock??entryPolicy?.block(setup.receivedAt,at));
+  // Keep a blocked setup only while it can close an existing opposite position.
+  if(setup&&entryBlock&&!s.position){decision(s,setup,at,entryBlock.status,entryBlock.reason);s.setup=null;setup=null;}
+  if(setup&&!setup.triggered&&!entryBlock){
     const q=atmContract(tick.spot,setup.action==="BUY"?"CE":"PE",tick.chain,at);
     if(q)setup.prepared={contractId:q.id,ask:q.ask,bid:q.bid,at};
   }
@@ -207,7 +214,8 @@ export function markLimitPaper(previous: LimitState, tick: { at: string; spot: n
     }
   }
   setup=s.setup;
-  if(!s.position&&s.enabled&&setup?.triggered&&eligible(s,setup,at)){
+  if(setup&&entryBlock&&!s.position){decision(s,setup,at,entryBlock.status,entryBlock.reason);s.setup=null;setup=null;}
+  if(!s.position&&s.enabled&&setup?.triggered&&eligible(s,setup,at,entryPolicy)){
     if(setup.action==="BUY"?tick.spot<=setup.high:tick.spot>=setup.low){decision(s,setup,at,"BREAKOUT_REVERSED","Index returned inside the signal level before a complete limit fill.");s.setup=null;return s;}
     const contract=setup.attempt?tick.chain.find(q=>q.id===setup!.attempt!.contractId&&fresh(q.at,at)):atmContract(tick.spot,setup.action==="BUY"?"CE":"PE",tick.chain,at);
     if(!contract){

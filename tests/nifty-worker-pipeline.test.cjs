@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),Module=require('node:module'),ts=require('typescript');
-const root=path.resolve(__dirname,'..'),base=Date.parse('2026-10-30T04:00:00Z'),at=n=>new Date(base+n*1000).toISOString();
+const root=path.resolve(__dirname,'..'),base=Date.parse('2026-10-29T04:00:00Z'),at=n=>new Date(base+n*1000).toISOString();
 function load(name){const f=path.join(root,'app/lib/algo',name+'.ts'),m=new Module(f,module);m.require=id=>id.startsWith('./')?load(id.slice(2)):require(id);m._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,f);return m.exports;}
 function worker(kind,{tickAuditError=false}={}){
  const hams=kind==='hams',file=path.join(root,'scripts',hams?'hams-final-worker.cjs':'nifty-paper-worker.cjs'),realRequire=Module.createRequire(file);
@@ -72,9 +72,23 @@ for(const kind of ['nifty','hams'])test(`${kind} actual worker: saved receipt â†
  const sig={id:'pipeline-'+kind,strategyId:hams?'nifty_hams_final_3m_v1':'nifty',symbol:'NSE:NIFTY',action:'BUY',timeframe:hams?'3':'1',metadata};
  w.setRows([{id:'db-row',strategy_id:sig.strategyId,received_at:at(2),signal:sig,raw_payload:{automation:{mode:'PAPER'}}}]);w.setTime(3);await w.poll();
  assert.equal(w.get().state.rulesV2.setup.id,sig.id);assert.equal(w.get().decisions.at(-1).status,'WAITING_FOR_INDEX_BREAK');assert.equal(w.get().decisions.at(-1).decidedAt,at(3));
- price(w,4,'NSE:NIFTY50-INDEX',{ltp:22511});const p=w.get().state.position;assert.equal(p.contract.id,'CE');assert.equal(p.orderType,'LIMIT');assert.equal(p.entry,100);assert.equal(p.lots,1);assert.equal(p.stop,80);assert.equal(p.target,200);assert.notEqual(w.get().status,'PROCESSING_ERROR');
+ price(w,4,'NSE:NIFTY50-INDEX',{ltp:22511});const p=w.get().state.position;assert.equal(p.contract.id,'CE');assert.equal(p.orderType,'LIMIT');assert.equal(p.entry,100);assert.equal(p.lots,1);assert.equal(p.stop,80);assert.equal(p.target,hams?170:200);assert.notEqual(w.get().status,'PROCESSING_ERROR');
  await w.poll();assert.equal(w.get().state.position.openedAt,p.openedAt);
  price(w,5,'CE',{bid_price:79,ask_price:80,bid_size:5000,ask_size:5000});assert.equal(w.get().state.position,null);assert.equal(w.get().state.trades.at(-1).reason,'PREMIUM_SL');assert.equal(w.get().state.rulesV2.nextLots,2);
+});
+test('HAMS worker records Friday and off-window receipts without creating an entry setup',async()=>{
+ for(const [offset,status] of [[86400,'FRIDAY_NO_ENTRY'],[1800,'OUTSIDE_ENTRY_WINDOW']]){
+  const w=worker('hams'),rulesV2=load('niftyLimitPaper').newLimitState(at(-60),3,false,true);
+  w.start({...load('hamsFinalPaper').emptyHamsState(),enabled:true,rulesV2,balance:1000000},contracts);
+  w.setTime(offset);w.heartbeat();
+  for(const c of contracts)price(w,offset,c.id,{bid_price:99,ask_price:100,bid_size:5000,ask_size:5000});
+  price(w,offset,'NSE:NIFTY50-INDEX',{ltp:22500});
+  const sig={id:'blocked-'+offset,strategyId:'nifty_hams_final_3m_v1',symbol:'NSE:NIFTY',action:'BUY',timeframe:'3',metadata:{hamsFinalPaper:{kind:'SIGNAL',closedAt:at(offset),high:22510,low:22490}}};
+  w.setRows([{id:sig.id,strategy_id:sig.strategyId,received_at:at(offset+1),signal:sig,raw_payload:{automation:{mode:'PAPER'}}}]);
+  w.setTime(offset+1);await w.poll();price(w,offset+2,'NSE:NIFTY50-INDEX',{ltp:22511});
+  const result=w.get();assert.equal(result.state.position,null);assert.equal(result.state.rulesV2.setup,null);
+  assert.equal(result.state.enabled,true);assert.equal(result.decisions.at(-1).status,status);
+ }
 });
 test('HAMS ignores unrelated contract messages for rule evaluation but still records real index ticks',()=>{
  const w=worker('hams'),v=load('niftyLimitPaper').newLimitState(at(-60),3,false,true);w.start({...load('hamsFinalPaper').emptyHamsState(),enabled:true,rulesV2:v,balance:1000000},contracts);prime(w);

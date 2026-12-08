@@ -20,6 +20,7 @@ function loadAlgo(name) {
 const { emptyHamsState, setHamsEnabled, enterHams, markHams, hamsContract, hamsFinalRules } = loadAlgo('hamsFinalPaper');
 const { loadHamsRecords, hamsRecoveryView } = loadAlgo('hamsHistory');
 const { initializeHamsLimits, receiveHamsLimit, markHamsLimit, emergencyHamsLimit, project } = loadAlgo('hamsLimitAdapter');
+const { hamsEntrySchedule } = loadAlgo('hamsEntrySchedule');
 const { applyReconstruction } = loadAlgo('paperReconciliation');
 const { canArmNifty } = loadAlgo('niftyLimitPaper');
 const { niftyFreshSessionAt, startNiftyLossCycle, niftyPaperStatus } = loadAlgo('niftyLossCycle');
@@ -257,8 +258,9 @@ function tryEntry() {
 }
 async function prepare(signal) {
   const { recoverForFreshSignal } = require('./hams-independent-recovery.cjs');
-  if(signal.symbol==='NSE:NIFTY' && signal.timeframe==='3' && ['BUY','SELL'].includes(signal.action) && reviewRequired() && owned() && spot && Date.now()-spot.at<=5000) {
-    const recovered=recoverForFreshSignal({state,decisions,incidents},signal,now());
+  const processedAt=now();
+  if(signal.symbol==='NSE:NIFTY' && signal.timeframe==='3' && ['BUY','SELL'].includes(signal.action) && reviewRequired() && !hamsEntrySchedule.block(signal.receivedAt,processedAt) && owned() && spot && Date.now()-spot.at<=5000) {
+    const recovered=recoverForFreshSignal({state,decisions,incidents},signal,processedAt);
     if(recovered){
       state=recovered.state;decisions=recovered.decisions;incidents=recovered.incidents;pending=null;mark=null;
       save();audit('RECOVERY_AUTO_EXCLUDED',{signalId:signal.id,reason:'NEXT_SIGNAL_INDEPENDENT'});
@@ -267,7 +269,7 @@ async function prepare(signal) {
   if(state.rulesV2){
     if(signal.symbol!=='NSE:NIFTY'||signal.timeframe!=='3') { decide(signal,'INVALID_SIGNAL');return; }
     if(reviewRequired()){decide(signal,'RECOVERY_REVIEW_REQUIRED');return;}
-    state=receiveHamsLimit(state,{...signal,interval:3},now());decisions=state.rulesV2.decisions;save();if(state.rulesV2.setup?.triggered)tryEntry();return;
+    state=receiveHamsLimit(state,{...signal,interval:3},processedAt);decisions=state.rulesV2.decisions;save();if(state.rulesV2.setup?.triggered)tryEntry();return;
   }
   if (pending) { decide(pending.signal,'SUPERSEDED'); pending=null; }
   if (state.seen.includes(`${signal.strategyId}:${signal.id}`)) return;

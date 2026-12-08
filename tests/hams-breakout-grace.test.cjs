@@ -3,7 +3,7 @@ function load(name){const f=path.resolve(__dirname,`../app/lib/algo/${name}.ts`)
 const core=load('niftyLimitPaper'),adapter=load('hamsLimitAdapter'),{emptyHamsState}=load('hamsFinalPaper');
 // Retain coverage for saved deployments using the original 20-second policy.
 const hams={receiveHamsLimit:(s,signal,at)=>adapter.receiveHamsLimit(s,signal,at,false),markHamsLimit:(s,tick)=>adapter.markHamsLimit(s,tick,false)};
-const at=n=>new Date(Date.parse('2026-10-30T04:00:00Z')+n*1000).toISOString();
+const at=n=>new Date(Date.parse('2026-10-29T04:00:00Z')+n*1000).toISOString();
 const q=(side,t,ask=100,size=20000)=>({id:side,side,expiry:'2026-11-03',strike:22500,lotSize:65,at:at(t),bid:ask-1,ask,bidSize:size,askSize:size});
 const sig=(action='BUY',received=17)=>({id:'grace-'+action,action,closedAt:at(0),receivedAt:at(received),high:22510,low:22490,interval:3});
 function initial(){return {...emptyHamsState(),enabled:true,balance:1000000,rulesV2:core.newLimitState(at(-60),3,false,true)};}
@@ -11,7 +11,7 @@ function tick(s,t,spot=22511,ask=100,size=20000){return hams.markHamsLimit(s,{at
 function history(action='BUY',end=18,skip=()=>false){let s=initial();for(let n=-1;n<=end;n++){if(skip(n))continue;s=tick(s,n,n<2?22500:action==='BUY'?22511:22489);}return s;}
 for(const action of ['BUY','SELL'])test(`HAMS late ${action} fills current premium inside grace, not historical breakout price`,()=>{
  let s=hams.receiveHamsLimit(history(action),sig(action),at(18));assert.equal(s.status,'BREAKOUT_GRACE_ACTIVE');assert.equal(s.position,null);assert.equal(s.rulesV2.setup.breakoutAt,at(2));assert.equal(s.rulesV2.setup.breakoutDeadline,at(22));
- s=tick(s,18.1,action==='BUY'?22511:22489,120);assert.equal(s.position.entry,120);assert.equal(s.position.openedAt,at(18.1));assert.equal(s.position.orderType,'LIMIT');assert.equal(s.position.entryLimit,124);assert.equal(s.position.stop,100);assert.equal(s.position.target,220);assert.equal(s.position.contract.side,action==='BUY'?'CE':'PE');assert.equal(s.position.breakoutTimePrecision,'SECOND_BUCKET');
+ s=tick(s,18.1,action==='BUY'?22511:22489,120);assert.equal(s.position.entry,120);assert.equal(s.position.openedAt,at(18.1));assert.equal(s.position.orderType,'LIMIT');assert.equal(s.position.entryLimit,124);assert.equal(s.position.stop,100);assert.equal(s.position.target,190);assert.equal(s.position.contract.side,action==='BUY'?'CE':'PE');assert.equal(s.position.breakoutTimePrecision,'SECOND_BUCKET');
 });
 test('older-than-20-second breakout and processing delayed beyond the deadline are rejected',()=>{
  for(const received of [17,22]){const s=hams.receiveHamsLimit(history('BUY',23),sig('BUY',received),at(23));assert.equal(s.position,null);assert.equal(s.rulesV2.setup,null);assert.equal(s.status,'MISSED_BREAKOUT');assert.match(s.rulesV2.decisions.at(-1).reason,/20-second/);}

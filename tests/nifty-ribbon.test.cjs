@@ -12,9 +12,9 @@ test('Ribbon signal is paper-only, validates three-minute candle and strips othe
  assert.throws(()=>ribbon.isolateRibbonSignal({...input,strategyId:'nifty_hams_final_3m_v1'}));
  const old={strategyId:'nifty_hams_final_3m_v1',metadata:{hamsFinalPaper:{kind:'SIGNAL'}}};assert.equal(ribbon.isolateRibbonSignal(old),old);
 });
-test('Ribbon and HAMS share identical limit rules but independent capital, positions and sizing',()=>{
+test('Ribbon and HAMS share limit fills and stop sizing but keep independent targets and state',()=>{
  const a=load('ribbonLimitAdapter'),b=load('hamsLimitAdapter'),p=load('ribbonPaper');
- const at=n=>new Date(Date.parse('2026-11-06T04:00:00Z')+n*1000).toISOString();
+ const at=n=>new Date(Date.parse('2026-11-05T04:00:00Z')+n*1000).toISOString();
  const base=a.initializeHamsLimits({...p.emptyHamsState(),enabled:true},at(-60));
  assert.equal(base.balance,1000000);assert.equal(base.rulesV2.interval,3);
  let x=structuredClone(base),y=structuredClone(base);
@@ -23,7 +23,8 @@ test('Ribbon and HAMS share identical limit rules but independent capital, posit
  const signal={id:'ribbon-test',action:'BUY',closedAt:at(0),receivedAt:at(3),high:22520,low:22470,interval:3};
  x=a.receiveHamsLimit(x,signal,at(3));y=b.receiveHamsLimit(y,signal,at(3));
  x=a.markHamsLimit(x,{at:at(4),spot:22521,chain:[quote(4)]});y=b.markHamsLimit(y,{at:at(4),spot:22521,chain:[quote(4)]});
- assert.ok(x.position);assert.deepEqual(x.position,y.position);assert.equal(x.position.entryLimit,104);assert.equal(x.position.stop,80);assert.equal(x.position.target,200);
+ assert.ok(x.position);assert.ok(y.position);const {target,targetCapPoints,...hamsPosition}=y.position;
+ assert.deepEqual(x.position,{...hamsPosition,target:200});assert.equal(x.position.entryLimit,104);assert.equal(x.position.stop,80);assert.equal(target,170);assert.equal(targetCapPoints,70);
  assert.equal(base.position,null);assert.equal(base.nextLots,1);
  assert.ok(x.seen.every(id=>id.startsWith('nifty_ribbon_test_3m_v1:')));
 });
