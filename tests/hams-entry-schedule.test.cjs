@@ -19,19 +19,32 @@ function opened(when='09:58:00',p={}){
 }
 
 test('HAMS accepts 09:15 and each full last entry minute, using IST rather than UTC',()=>{
-  for(const clock of ['09:15:00','09:59:59.900','11:01:00','11:29:59.900','12:00:00','12:29:59.900','14:00:00','14:45:59.900']){
+  for(const clock of ['09:15:00','09:59:59.900','11:01:00','11:29:59.900','11:30:00','11:59:59.999','12:00:00','12:29:59.900','14:00:00','14:45:59.900']){
     const when=at(clock),sig=signal(when);
     const s=receiveHamsLimit(tick(initial(),when),sig);
     const filled=tick(s,add(when,10),22511);
     assert.equal(filled.position?.signalId,sig.id,clock);
     assert.equal(filled.position.target,170,clock);
   }
-  for(const clock of ['09:14:59.999','10:00:00','11:00:59.999','11:30:00','11:59:59.999','12:30:00','13:59:59.999','14:46:00']){
+  for(const clock of ['09:14:59.999','10:00:00','11:00:59.999','12:30:00','13:59:59.999','14:46:00']){
     const when=at(clock);
     const s=receiveHamsLimit(tick(initial(),when),signal(when));
     assert.equal(tick(s,add(when,10),22511).position,null,clock);
     assert.equal(s.rulesV2.setup,null,clock);
   }
+});
+
+test('the continuous midday window lets an existing setup fill across both former boundaries',()=>{
+  for(const [received,fill] of [['11:29:59.500','11:30:00'],['11:59:59.500','12:00:00']]){
+    const when=at(received),sig=signal(when);
+    const armed=receiveHamsLimit(tick(initial(),when),sig);
+    const entered=tick(JSON.parse(JSON.stringify(armed)),at(fill),22511);
+    assert.equal(entered.position?.signalId,sig.id);
+  }
+  const when=at('11:50:00');
+  const expired=tick(receiveHamsLimit(tick(initial(),when),signal(when)),at('12:20:00'),22511);
+  assert.equal(expired.status,'SETUP_EXPIRED');
+  assert.equal(expired.position,null);
 });
 
 test('blocked receipt, delayed processing and a saved setup cannot carry into another window',()=>{
@@ -40,14 +53,14 @@ test('blocked receipt, delayed processing and a saved setup cannot carry into an
   assert.equal(paused.status,'OUTSIDE_ENTRY_WINDOW');
   assert.equal(tick(paused,add(open,1),22511).position,null);
 
-  const end=at('11:29:59.500'),outside=at('11:30:00');
+  const end=at('12:29:59.500'),outside=at('12:30:00');
   const late=receiveHamsLimit(tick(initial(),outside),signal(end),outside);
   assert.equal(late.status,'ENTRY_WINDOW_EXPIRED');
 
-  const start=at('11:28:59'),sig=signal(start);
+  const start=at('12:28:59'),sig=signal(start);
   let s=receiveHamsLimit(tick(initial(),start),sig);
-  s=tick(s,at('11:29:59.400'),22500);
-  s=tick(s,at('11:29:59.500'),22511,99,100,1);
+  s=tick(s,at('12:29:59.400'),22500);
+  s=tick(s,at('12:29:59.500'),22511,99,100,1);
   assert.equal(s.status,'WAITING_FOR_ENTRY_DEPTH');
   const filledTooLate=tick(JSON.parse(JSON.stringify(s)),outside,22511);
   assert.equal(filledTooLate.position,null);
@@ -55,10 +68,10 @@ test('blocked receipt, delayed processing and a saved setup cannot carry into an
   assert.equal(filledTooLate.status,'ENTRY_WINDOW_EXPIRED');
 
   // No tick was received in the gap, but a restart cannot make it the same window.
-  const skippedGap=tick(JSON.parse(JSON.stringify(s)),at('12:00:00'),22511);
+  const skippedGap=tick(JSON.parse(JSON.stringify(s)),at('14:00:00'),22511);
   assert.equal(skippedGap.position,null);
   assert.equal(skippedGap.rulesV2.setup,null);
-  const newSignalAt=at('12:00:01'),next=receiveHamsLimit(tick(skippedGap,newSignalAt),signal(newSignalAt));
+  const newSignalAt=at('14:00:01'),next=receiveHamsLimit(tick(skippedGap,newSignalAt),signal(newSignalAt));
   assert.ok(tick(next,add(newSignalAt,1000),22511).position);
 });
 
@@ -79,7 +92,7 @@ test('stop, target, VIX, charges, and the scheduled time exit still work outside
   assert.equal(s.position.target,180);
   const gap=tick(s,at('10:00:05'));
   assert.equal(gap.position.signalId,s.position.signalId);
-  for(const [when,bid,reason] of [['10:05:00',78,'PREMIUM_SL'],['11:35:00',181,'PREMIUM_TARGET'],['14:50:00',181,'TIME_EXIT']]){
+  for(const [when,bid,reason] of [['10:05:00',78,'PREMIUM_SL'],['12:35:00',181,'PREMIUM_TARGET'],['14:50:00',181,'TIME_EXIT']]){
     const result=tick(gap,at(when),22500,bid,bid+.5);
     assert.equal(result.position,null);
     assert.equal(result.trades.at(-1).reason,reason);
@@ -100,9 +113,9 @@ test('out-of-window opposite breakouts may exit but cannot reverse, even when th
   assert.equal(exit.position,null);
   assert.equal(exit.rulesV2.setup,null);
 
-  const permittedAt=at('11:29:59'),held=tick(opened(),permittedAt);
+  const permittedAt=at('12:29:59'),held=tick(opened(),permittedAt);
   const permitted=receiveHamsLimit(held,signal(permittedAt,'SELL'));
-  const boundary=tick(permitted,at('11:30:00'),22489);
+  const boundary=tick(permitted,at('12:30:00'),22489);
   assert.equal(boundary.trades.at(-1).reason,'OPPOSITE_BREAKOUT');
   assert.equal(boundary.position,null);
 });
