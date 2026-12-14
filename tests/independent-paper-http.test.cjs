@@ -1,4 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const {createHmac}=require('node:crypto');
 const {createIndependentPaperEngine}=require('../scripts/independent-paper-engine.cjs');
 const {createIndependentPaperHttp}=require('../scripts/independent-paper-http.cjs');
 const at='2026-11-20T04:00:00.000Z',webhookSecret='fixture-webhook-secret',adminToken='fixture-private-admin-token-32-characters';
@@ -10,8 +11,11 @@ test('direct HTTP receipts are durable, authenticated, bounded and unambiguously
  try{
  assert.equal((await fetch(root+'/state/current')).status,401);
  assert.equal((await post('/api/v1/webhooks/tradingview',{...payload,secret:'wrong'})).status,401);
- const probe={secret:webhookSecret,strategyId:'independent_delivery_check_v1',signalId:'shadow-check-fixture-1',metadata:{diagnostic:true}};
+ const diagnosticSecret=createHmac('sha256',webhookSecret).update('shadow-delivery-only-v2').digest('hex');
+ const probe={secret:diagnosticSecret,strategyId:'independent_delivery_check_v1',signalId:'shadow-check-fixture-1',metadata:{diagnostic:true}};
  assert.equal((await post('/api/v1/webhooks/tradingview',{...probe,secret:'wrong'})).status,401);
+ assert.equal((await post('/api/v1/webhooks/tradingview',{...probe,secret:webhookSecret})).status,401);
+ assert.equal((await post('/api/v1/webhooks/tradingview',{...payload,secret:diagnosticSecret})).status,401);
  const checked=await post('/api/v1/webhooks/tradingview',probe);assert.equal(checked.status,202);assert.equal((await checked.json()).diagnostic,true);
  assert.equal((await (await post('/api/v1/webhooks/tradingview',probe)).json()).duplicate,true);
  assert.equal(engine.health().pendingSignals,0);assert.equal(engine.health().deliveryChecks.count,1);assert.equal(engine.read('current').revision,0);
