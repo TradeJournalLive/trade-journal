@@ -1,6 +1,6 @@
 import { istSession, type LimitEntryPolicy } from "./niftyLimitPaper";
 
-const windows = [[555, 600], [661, 750], [840, 886]] as const;
+const windows = [[555, 600], [661, 781], [840, 886]] as const;
 
 function sessionAt(at: string) {
   if (!Number.isFinite(Date.parse(at))) return null;
